@@ -1,0 +1,35 @@
+# Local configuration and credentials
+/config.json
+.env
+.env.*
+!.env.example
+*.PublishSettings
+*.publishsettings
+*.pubxml
+*.pubxml.user
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Local data and logs
+/dashboard_state.json
+/paper_state.json
+/scrip_master.json
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.log
+/logs/
+
+# Python and editor files
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.vscode/settings.json

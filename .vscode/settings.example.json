@@ -1,0 +1,18 @@
+{
+    "appService.zipIgnorePattern": [
+        ".venv{,/**}",
+        ".git{,/**}",
+        ".vscode{,/**}",
+        "__pycache__{,/**}",
+        "logs{,/**}",
+        "config.json",
+        "dashboard_state.json",
+        "paper_state.json",
+        "trade_history.db*",
+        "scrip_master.json",
+        "*.PublishSettings",
+        "*.publishsettings",
+        ".env*"
+    ],
+    "appService.deploySubpath": "."
+}

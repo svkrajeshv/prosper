@@ -1,0 +1,14 @@
+Flask>=3,<4
+gunicorn>=22,<24
+numpy>=1.26,<3
+pandas>=2.2,<4
+requests>=2.31,<3
+python-dotenv>=1,<2
+pyotp>=2.9,<3
+logzero>=1.7,<2
+websocket-client>=1.8,<2
+websockets>=13,<16
+smartapi-python>=1.5,<2
+tzdata>=2024.1
+yfinance>=0.2,<2
+matplotlib>=3.8,<4
