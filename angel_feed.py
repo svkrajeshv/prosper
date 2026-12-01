@@ -13,6 +13,7 @@ import asyncio
 import threading
 
 import pandas as pd
+from app_logs import logger
 
 TFMIN = {"1m": 1, "3m": 3, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "1h": 60, "1d": 1440}
 EXCH_TYPE = {"NSE": 1, "NFO": 2, "BSE": 3, "BFO": 4, "MCX": 5}
@@ -81,6 +82,7 @@ class LiveFeed:
 
         def on_open(ws):
             self.connected = self.opened = True
+            logger.info("Angel WebSocket connected")
             self._subscribe(sws, set(self.subs))
 
         def on_data(ws, msg):
@@ -88,6 +90,7 @@ class LiveFeed:
 
         def on_down(*a):
             self.connected = False
+            logger.warning("Angel WebSocket disconnected")
 
         sws.on_open, sws.on_data, sws.on_error, sws.on_close = on_open, on_data, on_down, on_down
         self.sws = sws
@@ -112,11 +115,12 @@ class LiveFeed:
             self.connected, self.reseed = False, True
             delay = 5 if self.opened else min(delay * 2, 60)
             self.opened = False
+            logger.warning("Angel WebSocket stopped; reconnecting in %s seconds", delay)
             await asyncio.sleep(delay)
             try:
                 await asyncio.to_thread(self.client.login)       # fresh tokens before reconnecting
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("Angel WebSocket login retry failed: %s", type(e).__name__)
 
     async def _consume(self) -> None:
         while True:
@@ -135,8 +139,8 @@ class LiveFeed:
                     for key in self.tokmap[tok]:
                         self.builders[key].tick(float(px) / 100.0, ts)
                 self.dirty.set()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("Angel tick processing failed: %s", type(e).__name__)
 
     async def ensure(self, pairs: list) -> None:
         """Seed + subscribe any (WatchItem, tf) not yet tracked. REST is used only here."""
@@ -157,10 +161,15 @@ class LiveFeed:
                     self.builders[key] = CandleBuilder(tf, seed, ex)
                     self.tokmap.setdefault(wt, []).append(key)
                 self.errors.pop(key, None)
+                logger.info("Live feed ready: symbol=%r timeframe=%s", it.symbol, tf)
                 if (et, wt) not in self.subs:
                     self.subs.add((et, wt)); new.append((et, wt))
             except Exception as e:
+                previous = self.errors.get(key)
                 self.errors[key] = str(e)[:120]
+                if previous != self.errors[key]:
+                    logger.warning("Live feed setup failed: symbol=%r timeframe=%s error=%s",
+                                   it.symbol, tf, type(e).__name__)
         if new and self.connected and self.sws:
             await asyncio.to_thread(self._subscribe, self.sws, set(new))
 

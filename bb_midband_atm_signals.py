@@ -45,6 +45,7 @@ import numpy as np
 import pandas as pd
 import requests
 from dotenv import load_dotenv
+from app_logs import logger
 
 LOCAL_ENV_FILE = Path(__file__).resolve().with_name(".env")
 
@@ -644,14 +645,20 @@ def play_sound(path: str) -> None:
 def send_telegram(s: Settings, msg: str) -> None:
     if not s.bot_token or s.bot_token.startswith("PASTE") or not s.chat_id:
         print("[telegram] bot token / chat id not set - skipped")
+        logger.warning("Telegram send skipped: bot token or chat ID not configured")
         return
+    started = time.monotonic()
     try:
         r = requests.post(f"https://api.telegram.org/bot{s.bot_token}/sendMessage",
                           data={"chat_id": s.chat_id, "text": msg}, timeout=10)
         if not r.ok:
             print(f"[telegram] error {r.status_code}: {r.text}")
+            logger.warning("Telegram send failed: HTTP %s, elapsed=%.3fs", r.status_code, time.monotonic() - started)
+        else:
+            logger.info("Telegram accepted signal, elapsed=%.3fs", time.monotonic() - started)
     except requests.RequestException as e:
         print(f"[telegram] failed: {e}")
+        logger.warning("Telegram send failed: %s, elapsed=%.3fs", type(e).__name__, time.monotonic() - started)
 
 
 def send_paper(s: Settings, under: str, action: str, px: str, strike: str, tm: str) -> None:
@@ -699,15 +706,17 @@ def process_latest(d: pd.DataFrame, s: Settings, item: WatchItem, tf: str,
         _sent[k] = key
         return True
 
+    if first_time("log"):
+        logger.info("Signal detected: %s symbol=%r timeframe=%s candle_start=%s mode=%s",
+                    side, item.symbol, tf, sig_time, s.send_on)
+
     if s.alerts_on and first_time("console"):
         print(f"[ALERT] {side} signal ({tf}): {basis} | {item.symbol} | "
               f"Price {px} | ATM {opt} {option_sym}")
         play_sound(s.sound_file)
 
     if s.tg_on and first_time("tg"):
-        send_telegram(s, f"{side} SIGNAL\n{item.symbol} ({tf})\n{basis[0].upper() + basis[1:]}\n"
-                         f"Price: {px}\nATM Strike: {strike}\nOption: {option_sym}\n"
-                         f"Time: {sig_time}")
+        send_telegram(s, f"{side} SIGNAL\n{item.symbol}\nOption: {option_sym}\nTime: {sig_time}")
 
     if s.paper_on and first_time("paper"):
         send_paper(s, under, side, px, strike, sig_time)

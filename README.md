@@ -18,12 +18,33 @@ Open `http://127.0.0.1:8050`. The existing `start_app.bat` is an alternative
 Windows launcher. The local dashboard does not require a login and listens only
 on the local machine.
 
+The header's data chip is green when Angel data is running (WebSocket connected
+or REST mode) and red when paused, connecting, the market is closed, or the
+dashboard is using demo data. Hover over it for the status and last update;
+the chip does not guarantee that the latest market price is fresh.
+
 For live data, copy `.env.example` to `.env` and fill in the four `ANGEL_`
 credentials. Optional Telegram and paper-trader secrets can also be set there.
 Both the dashboard and signal script load `.env` from the project directory.
 Existing process environment variables take precedence; Azure deployments
 should use App Service settings instead. Keep `.env` private and never commit
 credentials. Other local settings remain in `config.json`, which is also ignored.
+
+## Application logs
+
+Open the **Logs** tab to view background feed, signal, paper-order and Telegram
+events by date. Times are in IST. Telegram acceptance is not proof of delivery
+to a device. The view refreshes every five seconds and shows at most the last
+256 KB of the selected day. The date list defaults to today and includes the
+last 30 days, even when no events were logged on a particular day.
+
+Logs are stored as `logs/YYYY-MM-DD/app.log` in the application's data
+directory (`.` locally, `/home/prosper` on Azure, or `PROSPER_DATA_DIR` when
+set). Cleanup runs on startup and hourly, keeping today and the previous 29
+days. **Delete all logs** removes the application's daily log files after
+confirmation; new events create a new file. Other files are left untouched.
+The logs contain selected application events, not arbitrary third-party or
+console output. Treat them as private: they may include trading information.
 
 ## Azure deployment
 
