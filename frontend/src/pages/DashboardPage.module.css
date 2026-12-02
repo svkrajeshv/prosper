@@ -1,0 +1,14 @@
+.grid {
+  display: grid;
+  grid-template-columns: 320px minmax(0, 1fr);
+  gap: var(--mantine-spacing-md);
+  align-items: start;
+
+  &[data-side='hidden'] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  @media (max-width: $mantine-breakpoint-md) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

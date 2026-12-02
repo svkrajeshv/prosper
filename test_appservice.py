@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import requests
+from werkzeug.exceptions import NotFound
 import pandas as pd
 import app_logs
 import dashboard
@@ -111,11 +112,12 @@ class AppServiceTests(unittest.TestCase):
             client = dashboard.app.test_client()
             self.assertEqual(client.get("/api/state").status_code, 401)
             self.assertEqual(client.get("/api/state", headers=headers).status_code, 200)
-            response = client.post("/api/run", json={"running": True},
+            # An unknown paper action is a harmless state-changing request: it is accepted but does nothing.
+            response = client.post("/api/paper", json={"action": "none"},
                                    headers={**headers, "Origin": "https://evil.example"},
                                    base_url="https://prosper.example")
             self.assertEqual(response.status_code, 403)
-            response = client.post("/api/run", json={"running": True},
+            response = client.post("/api/paper", json={"action": "none"},
                                    headers={**headers, "Origin": "https://prosper.example"},
                                    base_url="https://prosper.example")
             self.assertEqual(response.status_code, 200)
@@ -141,6 +143,41 @@ class AppServiceTests(unittest.TestCase):
         for route, heading in (("/positions", "Positions"), ("/pnl", "P&amp;L"), ("/settings", "Settings")):
             self.assertIn(f'<h1 style="margin-bottom:14px">{heading}</h1>',
                           client.get(route).get_data(as_text=True))
+
+    def test_unknown_paths_are_404_and_not_logged_as_errors(self):
+        client = dashboard.app.test_client()
+        with patch.object(dashboard.app_logs.logger, "error") as log_error:
+            for path in ("/wp-login.php", "/.env", "/api/nope"):
+                self.assertEqual(client.get(path).status_code, 404, path)
+            self.assertEqual(client.get("/api/nope").get_json(), {"error": NotFound.description})
+            self.assertEqual(client.delete("/api/state").status_code, 405)
+            self.assertIn(client.get("/favicon.ico").status_code, (200, 204))
+        log_error.assert_not_called()
+
+    def test_react_app_is_served_at_app_with_page_fallback(self):
+        client = dashboard.app.test_client()
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory) / "dist"
+            with patch.object(dashboard, "FRONTEND_DIST", dist):
+                response = client.get("/app/")
+                self.assertEqual(response.status_code, 404)
+                self.assertIn("npm run build", response.get_data(as_text=True))
+
+                (dist / "assets").mkdir(parents=True)
+                (dist / "index.html").write_text("<div id=root></div>", encoding="utf-8")
+                (dist / "assets" / "app-123.js").write_text("console.log(1)", encoding="utf-8")
+                (Path(directory) / "secret.txt").write_text("private", encoding="utf-8")
+                for path in ("/app", "/app/", "/app/positions", "/app/..%2fsecret.txt"):
+                    response = client.get(path)
+                    self.assertEqual((response.status_code, response.get_data(as_text=True)),
+                                     (200, "<div id=root></div>"), path)
+                    self.assertEqual(response.headers["Cache-Control"], "no-cache")
+                    response.close()
+                response = client.get("/app/assets/app-123.js")
+                self.assertEqual((response.status_code, response.get_data(as_text=True)), (200, "console.log(1)"))
+                self.assertIn("max-age=31536000", response.headers["Cache-Control"])
+                response.close()
+                self.assertEqual(client.get("/app/assets/missing.js").status_code, 404)
 
 
 class ApplicationLogTests(unittest.TestCase):

@@ -81,15 +81,28 @@ Do not share setting values or screenshots showing secrets. The local
 
 ## 4. Deploy and check
 
-1. In VS Code, press **Ctrl+Shift+P**, run **Azure App Service: Deploy to Web
+1. Build the React web app so it is included in the deployment (skip this if
+   you only use the classic dashboard; `/app` then shows a "not built"
+   message):
+
+   ```powershell
+   cd frontend; npm ci; npm run build; cd ..
+   ```
+
+   The deployment uploads `frontend/dist` and excludes `frontend/node_modules`
+   (see `appService.zipIgnorePattern` in `.vscode/settings.example.json`; add the
+   `frontend/node_modules{,/**}` entry to an existing `settings.json` if it is
+   missing, or about 160 MB of build tools is uploaded).
+2. In VS Code, press **Ctrl+Shift+P**, run **Azure App Service: Deploy to Web
    App...**, and select this project folder if prompted. Alternatively,
    right-click the project folder in Explorer or the web app in the Azure
    **Resources** view and select **Deploy to Web App...**.
    Choose the correct subscription and app, then confirm. This replaces the
    existing app's deployed files.
-2. Wait for deployment to finish and select **Browse Website**. Sign in with
-   username `dashboard` and the password configured above.
-3. Verify that the dashboard updates and, if live credentials were configured,
+3. Wait for deployment to finish and select **Browse Website**. Sign in with
+   username `dashboard` and the password configured above. The new web app is
+   at `/app/` on the same site and uses the same login.
+4. Verify that the dashboard updates and, if live credentials were configured,
    check the displayed source and warnings. Review App Service deployment and
    application logs if startup fails.
 

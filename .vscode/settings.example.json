@@ -4,6 +4,7 @@
         ".git{,/**}",
         ".vscode{,/**}",
         "__pycache__{,/**}",
+        "frontend/node_modules{,/**}",
         "logs{,/**}",
         "config.json",
         "dashboard_state.json",

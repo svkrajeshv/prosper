@@ -1,0 +1,9 @@
+/* The per-column "hide" button only appears on hover or keyboard focus, as in the classic dashboard. */
+.hide {
+  visibility: hidden;
+}
+
+.th:hover .hide,
+.th:focus-within .hide {
+  visibility: visible;
+}

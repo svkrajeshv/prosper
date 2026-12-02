@@ -1,0 +1,722 @@
+openapi: 3.1.0
+info:
+  title: Prosper Trading Dashboard API
+  version: 1.0.0-draft
+  summary: Contract between the Python backend and the React web / React Native clients.
+  description: |
+    Draft v1 contract (step 1 of the React migration). See `api-contract.md` for the
+    current (v0) routes, the v0 -> v1 mapping, the live-update stream and the rollout plan.
+
+    Conventions
+    - JSON in and out (`application/json`); errors use `application/problem+json` (RFC 9457),
+      including unknown routes (404) and wrong methods (405).
+    - State-changing requests (anything but GET) sent from another website are rejected with 403.
+    - Times are India Standard Time strings: `HH:MM:SS` for alerts and status,
+      `YYYY-MM-DD HH:MM:SS` for trades and positions, `YYYY-MM-DD` for dates.
+    - Money is in Indian rupees. Prices are option premium (or futures price for MCX futures).
+    - Read payloads keep the exact shapes the dashboard returns today, so the React client
+      can be built against the running backend before the server is refactored.
+    - Live updates are pushed over the WebSocket stream described in `api-contract.md`;
+      `GET /api/v1/state` returns the same snapshot for the initial load and as a fallback
+      (the stream is not available yet; poll this route until it is).
+servers:
+  - url: http://127.0.0.1:8050
+    description: Local dashboard (no login)
+  - url: https://{appName}.azurewebsites.net
+    description: Azure App Service
+    variables:
+      appName:
+        default: prosper
+security:
+  - {}
+  - dashboardBasic: []
+tags:
+  - name: Snapshot
+  - name: Settings
+  - name: Watchlist
+  - name: Paper trading
+  - name: Engine
+  - name: History
+  - name: Logs
+paths:
+  /api/v1/meta:
+    get:
+      tags: [Snapshot]
+      operationId: getMeta
+      summary: Static choices the client needs to build its forms
+      responses:
+        "200":
+          description: Supported timeframes and exchanges
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Meta" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/state:
+    get:
+      tags: [Snapshot]
+      operationId: getState
+      summary: Full dashboard snapshot (same payload as the live stream)
+      responses:
+        "200":
+          description: Current snapshot
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/State" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/settings:
+    get:
+      tags: [Settings]
+      operationId: getSettings
+      summary: Current strategy, risk and alert settings
+      responses:
+        "200":
+          description: Settings
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Settings" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    patch:
+      tags: [Settings]
+      operationId: updateSettings
+      summary: Change one or more settings
+      description: |
+        Partial update. Unknown keys are rejected. The whole request is applied only if every
+        value is valid; otherwise nothing changes and each bad field is listed in `errors`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SettingsPatch" }
+      responses:
+        "200":
+          description: Settings after the change
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Settings" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/watchlist:
+    get:
+      tags: [Watchlist]
+      operationId: listWatchlist
+      summary: Watched symbols with their latest indicator row
+      responses:
+        "200":
+          description: Watchlist in display order
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/WatchEntry" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [Watchlist]
+      operationId: addWatchItem
+      summary: Add a symbol
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WatchItemCreate" }
+      responses:
+        "201":
+          description: Added (enabled, default lots)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WatchItem" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/watchlist/{symbol}:
+    parameters:
+      - $ref: "#/components/parameters/Symbol"
+    patch:
+      tags: [Watchlist]
+      operationId: updateWatchItem
+      summary: Enable/disable a symbol or change its lots, timeframe or risk overrides
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WatchItemPatch" }
+      responses:
+        "200":
+          description: Updated item
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WatchItem" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+    delete:
+      tags: [Watchlist]
+      operationId: removeWatchItem
+      summary: Remove a symbol
+      responses:
+        "204": { description: Removed }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/alerts:
+    get:
+      tags: [Snapshot]
+      operationId: listAlerts
+      summary: Latest signal alerts (newest first, at most 100, kept in memory only)
+      responses:
+        "200":
+          description: Alerts
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 100
+                items: { $ref: "#/components/schemas/Alert" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/paper:
+    get:
+      tags: [Paper trading]
+      operationId: getPaper
+      summary: Paper account summary, open positions and the last 50 closed trades
+      responses:
+        "200":
+          description: Paper account
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PaperSummary" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/paper/positions/{key}/close:
+    parameters:
+      - name: key
+        in: path
+        required: true
+        description: Position key `SYMBOL|timeframe`, URL-encoded (e.g. `NIFTY%7C5m`).
+        schema: { type: string, pattern: "^[^|]+\\|[0-9]+[mhd]$" }
+    post:
+      tags: [Paper trading]
+      operationId: closePosition
+      summary: Manually square off one paper position at market
+      responses:
+        "200":
+          description: Account after the close
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PaperSummary" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/paper/close-all:
+    post:
+      tags: [Paper trading]
+      operationId: closeAllPositions
+      summary: Manually square off every open paper position
+      responses:
+        "200":
+          description: Account after the close
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PaperSummary" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/paper/reset:
+    post:
+      tags: [Paper trading]
+      operationId: resetPaper
+      summary: Clear paper positions, trades and day counters
+      description: Trade history already saved in the history database is kept.
+      responses:
+        "200":
+          description: Fresh account
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PaperSummary" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/engine:
+    get:
+      tags: [Engine]
+      operationId: getEngine
+      summary: Signal engine status
+      responses:
+        "200":
+          description: Status
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EngineStatus" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/history:
+    get:
+      tags: [History]
+      operationId: getHistory
+      summary: Closed trades and daily P&L from the history database
+      parameters:
+        - name: days
+          in: query
+          description: Look-back window in days (clamped to 1-100).
+          schema: { type: integer, minimum: 1, maximum: 100, default: 100 }
+      responses:
+        "200":
+          description: History, newest first
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/History" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/logs:
+    get:
+      tags: [Logs]
+      operationId: getLogs
+      summary: Application log text for one day
+      parameters:
+        - name: date
+          in: query
+          description: Day to read (`YYYY-MM-DD`, IST). Defaults to today; must be within the last 30 days.
+          schema: { type: string, format: date }
+      responses:
+        "200":
+          description: Log text (at most the last 256 KB of the day)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LogDay" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    delete:
+      tags: [Logs]
+      operationId: deleteLogs
+      summary: Delete all daily application log files
+      responses:
+        "200":
+          description: Number of daily log files deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted]
+                properties:
+                  deleted: { type: integer, minimum: 0 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+components:
+  securitySchemes:
+    dashboardBasic:
+      type: http
+      scheme: basic
+      description: |
+        Azure only, until token login replaces it (migration step 3). User name `dashboard`,
+        password from the `PROSPER_DASHBOARD_PASSWORD` app setting. Local runs need no login.
+  parameters:
+    Symbol:
+      name: symbol
+      in: path
+      required: true
+      description: Watchlist symbol, upper case (e.g. `NIFTY`, `CRUDEOILM`).
+      schema: { type: string, minLength: 1 }
+  responses:
+    Unauthorized:
+      description: Login required (Azure only)
+    NotFound:
+      description: The item does not exist
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Conflict:
+      description: The item already exists
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    ValidationFailed:
+      description: One or more values are invalid; nothing was changed
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Unavailable:
+      description: The feature is not initialised in this process
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+  schemas:
+    Problem:
+      type: object
+      description: RFC 9457 problem details.
+      required: [title, status]
+      properties:
+        type: { type: string, default: about:blank }
+        title: { type: string, examples: ["Invalid settings"] }
+        status: { type: integer }
+        detail: { type: string }
+        errors:
+          type: object
+          description: Field name -> message, for validation failures.
+          additionalProperties: { type: string }
+    Timeframe:
+      type: string
+      enum: ["1m", "3m", "5m", "10m", "15m", "30m", "1h", "1d"]
+    TimeframeOrDefault:
+      description: Empty string means "use the global timeframe setting".
+      anyOf:
+        - $ref: "#/components/schemas/Timeframe"
+        - const: ""
+    Exchange:
+      type: string
+      enum: [NSE, BSE, MCX]
+    Hhmm:
+      type: string
+      description: |
+        24-hour `HH:MM` (IST); empty switches the rule off. The server checks the hour and minute
+        ranges and stores the value normalised as `HH:MM` (`9:5` becomes `09:05`).
+      pattern: "^$|^[0-9]{1,2}:[0-9]{1,2}$"
+    DataSource:
+      type: string
+      description: "`angel` = live Angel One data, `demo` = simulated prices, `yfinance` = delayed Yahoo data."
+      enum: [angel, demo, yfinance]
+    Meta:
+      type: object
+      required: [timeframes, exchanges, source]
+      properties:
+        timeframes:
+          type: array
+          items: { $ref: "#/components/schemas/Timeframe" }
+        exchanges:
+          type: array
+          items: { $ref: "#/components/schemas/Exchange" }
+        source: { $ref: "#/components/schemas/DataSource" }
+    State:
+      type: object
+      required: [settings, source, status, alerts, paper, watch]
+      properties:
+        settings: { $ref: "#/components/schemas/Settings" }
+        source: { $ref: "#/components/schemas/DataSource" }
+        status: { $ref: "#/components/schemas/Status" }
+        alerts:
+          type: array
+          maxItems: 100
+          items: { $ref: "#/components/schemas/Alert" }
+        paper: { $ref: "#/components/schemas/PaperSummary" }
+        watch:
+          type: array
+          items: { $ref: "#/components/schemas/WatchEntry" }
+    Status:
+      type: object
+      required: [msg, updated]
+      properties:
+        msg:
+          type: string
+          description: Human-readable engine state, e.g. `starting`, `running - websocket live`, `market closed`.
+        updated: { type: string, description: "`HH:MM:SS` of the last completed cycle, or `-`." }
+        warn: { type: string, description: Present only when something needs attention (e.g. fell back to demo data). }
+    EngineStatus:
+      allOf:
+        - $ref: "#/components/schemas/Status"
+        - type: object
+          required: [source]
+          properties:
+            source: { $ref: "#/components/schemas/DataSource" }
+    Alert:
+      type: object
+      required: [time, side, text]
+      properties:
+        time: { type: string, examples: ["17:40:23"] }
+        side: { type: string, enum: [BUY, SELL] }
+        text: { type: string }
+    SettingsFields:
+      type: object
+      description: |
+        Every user-editable setting (the backend's `UI_KEYS`). Names are kept as-is because they
+        are persisted in `dashboard_state.json`. Risk values in `sl_pts`/`tgt_pts`/`trail_pts`/
+        `trail_after_tgt` are premium points or % of entry, per `sltg_mode`; `0` turns a rule off.
+      properties:
+        timeframe: { $ref: "#/components/schemas/Timeframe" }
+        send_on: { type: string, enum: [closed, live], description: Evaluate on the closed or the still-forming candle. }
+        poll_seconds: { type: number, exclusiveMinimum: 0, description: Engine refresh interval in seconds (REST mode); values below 0.2 are raised to 0.2. }
+        direction: { type: string, enum: [both, ce, pe], description: Which option side to trade. }
+        strategy: { type: string, enum: [bb, macd], description: "`bb` = BB Mid Band, `macd` = MACD histogram momentum." }
+        bb_period: { type: integer, minimum: 1 }
+        bb_dev: { type: number }
+        bb_on: { type: boolean, description: BB Mid confirms MACD entries (only used when strategy is macd). }
+        use_rsi: { type: boolean }
+        rsi_period: { type: integer, minimum: 1 }
+        macd_fast: { type: integer, minimum: 1 }
+        macd_slow: { type: integer, minimum: 1 }
+        macd_signal: { type: integer, minimum: 1 }
+        macd_entry_bars: { type: integer, minimum: 1 }
+        macd_exit_bars: { type: integer, minimum: 1 }
+        cpr_on: { type: boolean }
+        st_on: { type: boolean }
+        st_period: { type: integer, minimum: 1 }
+        st_mult: { type: number }
+        st_confirm: { type: boolean }
+        tg_on: { type: boolean, description: Send Telegram alerts. }
+        paper_enabled: { type: boolean, description: Auto-trade signals on the paper account. }
+        capital: { type: number }
+        lots: { type: integer, minimum: 0, description: Default lots per signal. }
+        sltg_mode: { type: string, enum: [pts, pct] }
+        sl_pts: { type: number, minimum: 0 }
+        tgt_pts: { type: number, minimum: 0 }
+        trail_pts: { type: number, minimum: 0 }
+        trail_after_tgt: { type: number, minimum: 0 }
+        expiry_mode: { type: string, enum: [Nearest, Next] }
+        strike_src: { type: string, enum: [live, signal], description: ATM from live spot or from the signal candle. }
+        max_age: { type: integer, minimum: 0, description: Ignore signals older than this many seconds. }
+        slip_pct: { type: number, minimum: 0 }
+        charges: { type: number, minimum: 0, description: Rupees per order. }
+        brokerage_pct: { type: number, minimum: 0 }
+        day_target: { type: number, minimum: 0 }
+        day_sl: { type: number, minimum: 0 }
+        day_trail: { type: number, minimum: 0 }
+        prem_pct: { type: number, description: Modelled ATM premium as % of spot (when no live option price). }
+        opt_delta: { type: number, description: Modelled premium change per spot point. }
+        lot_sizes: { type: string, description: "Overrides as `SYMBOL:qty` pairs, comma separated.", examples: ["NIFTY:75,BANKNIFTY:30"] }
+        win_start: { $ref: "#/components/schemas/Hhmm" }
+        win_end: { $ref: "#/components/schemas/Hhmm" }
+        squareoff: { $ref: "#/components/schemas/Hhmm" }
+        max_trades: { type: integer, minimum: 0, description: New trades per day; 0 = unlimited. }
+        mcx_on: { type: boolean }
+        mcx_mode: { type: string, enum: [options, futures] }
+        mcx_fut_contract: { type: string, enum: [Nearest, Next] }
+        mcx_win_start: { $ref: "#/components/schemas/Hhmm" }
+        mcx_win_end: { $ref: "#/components/schemas/Hhmm" }
+        mcx_squareoff: { $ref: "#/components/schemas/Hhmm" }
+        mcx_fut_sl: { type: number, minimum: 0, description: "% of entry price." }
+        mcx_fut_tgt: { type: number, minimum: 0 }
+        mcx_fut_trail: { type: number, minimum: 0 }
+        mcx_fut_trail_tgt: { type: number, minimum: 0 }
+        mcx_summary_on: { type: boolean }
+    Settings:
+      allOf:
+        - $ref: "#/components/schemas/SettingsFields"
+      required: [timeframe, send_on, bb_period, bb_dev, use_rsi, rsi_period, tg_on, poll_seconds,
+        paper_enabled, capital, lots, sl_pts, tgt_pts, trail_pts, trail_after_tgt, expiry_mode,
+        strike_src, max_age, slip_pct, charges, day_target, day_sl, day_trail, prem_pct, opt_delta,
+        lot_sizes, sltg_mode, squareoff, win_start, win_end, max_trades, direction, brokerage_pct,
+        bb_on, strategy, macd_fast, macd_slow, macd_signal, macd_entry_bars, macd_exit_bars, cpr_on,
+        st_on, st_period, st_mult, st_confirm, mcx_on, mcx_win_start, mcx_win_end, mcx_squareoff,
+        mcx_mode, mcx_fut_sl, mcx_fut_tgt, mcx_fut_trail, mcx_fut_trail_tgt, mcx_summary_on,
+        mcx_fut_contract]
+    SettingsPatch:
+      description: Any subset of Settings; at least one key, no unknown keys.
+      allOf:
+        - $ref: "#/components/schemas/SettingsFields"
+      minProperties: 1
+      unevaluatedProperties: false
+    RiskOverride:
+      description: Per-symbol override in the `sltg_mode` unit. Absent or null = use the setting default; 0 = off.
+      type: [number, "null"]
+      minimum: 0
+    WatchItem:
+      type: object
+      required: [symbol, exchange, token, timeframe, strike_step, underlying, exp_tag, enabled, lots]
+      properties:
+        symbol: { type: string }
+        exchange: { $ref: "#/components/schemas/Exchange" }
+        token: { type: string, description: Angel instrument token; empty = resolved automatically. }
+        timeframe: { $ref: "#/components/schemas/TimeframeOrDefault" }
+        strike_step: { type: integer, minimum: 0, description: 0 = automatic. }
+        underlying: { type: string, description: Empty = same as symbol. }
+        exp_tag: { type: string, description: "Expiry tag in option names, e.g. `25NOV`." }
+        enabled: { type: boolean }
+        lots: { type: integer, minimum: 0, description: 0 = use the default `lots` setting. }
+        sl: { $ref: "#/components/schemas/RiskOverride" }
+        tgt: { $ref: "#/components/schemas/RiskOverride" }
+        trail: { $ref: "#/components/schemas/RiskOverride" }
+        trail_tgt: { $ref: "#/components/schemas/RiskOverride" }
+    WatchItemCreate:
+      type: object
+      required: [symbol]
+      additionalProperties: false
+      properties:
+        symbol: { type: string, minLength: 1, description: Stored upper case. }
+        exchange: { $ref: "#/components/schemas/Exchange", default: NSE }
+        timeframe: { $ref: "#/components/schemas/TimeframeOrDefault", default: "" }
+    WatchItemPatch:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        enabled: { type: boolean }
+        lots: { type: integer, minimum: 0 }
+        timeframe: { $ref: "#/components/schemas/TimeframeOrDefault" }
+        sl: { $ref: "#/components/schemas/RiskOverride" }
+        tgt: { $ref: "#/components/schemas/RiskOverride" }
+        trail: { $ref: "#/components/schemas/RiskOverride" }
+        trail_tgt: { $ref: "#/components/schemas/RiskOverride" }
+    WatchEntry:
+      allOf:
+        - $ref: "#/components/schemas/WatchItem"
+        - type: object
+          required: [row]
+          properties:
+            row:
+              description: Latest computed values; null until the first cycle for this symbol.
+              oneOf:
+                - $ref: "#/components/schemas/SignalRow"
+                - $ref: "#/components/schemas/SignalRowError"
+                - type: "null"
+    SignalRowError:
+      type: object
+      required: [symbol, tf, err]
+      additionalProperties: false
+      properties:
+        symbol: { type: string }
+        tf: { $ref: "#/components/schemas/Timeframe" }
+        err: { type: string, minLength: 1, maxLength: 120, description: e.g. `waiting for live feed - loading history`. }
+    SignalRow:
+      type: object
+      required: [symbol, tf, close, mid, bb, rsi, zone, atm, last, err, st, hist, hbar, ind]
+      properties:
+        symbol: { type: string }
+        tf: { $ref: "#/components/schemas/Timeframe" }
+        close: { type: number }
+        mid: { type: [number, "null"], description: Bollinger middle band. }
+        bb: { type: string, enum: [ABOVE, BELOW] }
+        rsi: { type: [number, "null"] }
+        zone: { type: string, enum: ["BUY zone", "SELL zone", "-"] }
+        atm: { type: integer, description: ATM strike. }
+        last: { type: string, description: "Last signal, e.g. `SELL NIFTY24400PE @ 24419.99 (14:25)`, or `-`." }
+        err: { type: string, const: "" }
+        st: { type: string, enum: [UP, DOWN, "OFF"], description: Supertrend direction. }
+        hist: { type: [number, "null"], description: MACD histogram. }
+        hbar: { type: string, enum: [cross, dark, light, flat, "-"] }
+        ind:
+          description: Per-indicator chips; null when there are not enough candles yet.
+          oneOf:
+            - $ref: "#/components/schemas/IndicatorChips"
+            - type: "null"
+    IndicatorChips:
+      type: object
+      required: [bb, rsi, macd, st, cpr, sig]
+      properties:
+        bb: { $ref: "#/components/schemas/Chip" }
+        rsi: { $ref: "#/components/schemas/Chip" }
+        macd: { $ref: "#/components/schemas/Chip" }
+        st: { $ref: "#/components/schemas/Chip" }
+        cpr: { $ref: "#/components/schemas/Chip" }
+        sig: { $ref: "#/components/schemas/Chip" }
+    Chip:
+      type: array
+      description: "`[state, direction, reason]` - direction is 1 bullish, -1 bearish, 0 none."
+      prefixItems:
+        - { type: string, enum: ["ON", "OFF", SHIFTED, WAIT] }
+        - { type: integer, enum: [-1, 0, 1] }
+        - { type: string }
+      minItems: 3
+      maxItems: 3
+    PaperSummary:
+      type: object
+      required: [capital, realized, unreal, equity, day, blocked, trail_on, n, signals, opened, mtm, win, pos, trades]
+      properties:
+        capital: { type: number }
+        realized: { type: number, description: Realised P&L since the last reset. }
+        unreal: { type: number, description: Unrealised P&L of open positions. }
+        equity: { type: number, description: capital + realized + unreal. }
+        day: { type: number, description: "Today's P&L (realised + unrealised)." }
+        mtm: { type: number, description: realized + unreal. }
+        blocked: { type: boolean, description: New trades stopped for today (day SL / target / trail hit). }
+        trail_on: { type: boolean, description: Day MTM trail is active. }
+        n: { type: integer, description: Closed trades in the account (max 500 kept). }
+        signals: { type: integer, description: Signals seen today. }
+        opened: { type: integer, description: Positions opened today. }
+        win: { type: number, description: Win rate %, one decimal. }
+        pos:
+          type: array
+          items: { $ref: "#/components/schemas/Position" }
+        trades:
+          type: array
+          maxItems: 50
+          description: Last 50 closed trades, newest first.
+          items: { $ref: "#/components/schemas/ClosedTrade" }
+    PositionBase:
+      type: object
+      required: [symbol, tf, dir, side, inst, mkt, opt, qty, entry, entry_time, prem, spot, src]
+      properties:
+        symbol: { type: string }
+        tf: { $ref: "#/components/schemas/Timeframe" }
+        dir: { type: integer, enum: [-1, 1], description: Signal direction (1 = BUY/CE, -1 = SELL/PE). }
+        side: { type: integer, enum: [-1, 1], description: 1 long, -1 short (only MCX futures go short). }
+        inst: { type: string, enum: [OPT, FUT] }
+        mkt: { $ref: "#/components/schemas/Exchange" }
+        opt: { type: string, description: "Contract traded, e.g. `NIFTY24400CE` or `CRUDEOILM FUT`." }
+        qty: { type: integer }
+        entry: { type: number, description: Fill price including slippage. }
+        entry_time: { type: string, examples: ["2026-12-02 17:40:22"] }
+        prem: { type: number, description: Latest price of the contract. }
+        spot: { type: number, description: Latest underlying price. }
+        stop: { type: [number, "null"], description: Current stop price, if any. }
+        tgt_hit: { type: boolean }
+        src: { type: string, enum: [live, model], description: Live option prices or modelled premium. }
+        why: { type: string, description: Why modelled prices are used (empty when live). }
+        cost_in: { type: number, description: Entry charges (Rs). }
+        prem0: { type: number, description: Internal - premium at entry before slippage. }
+        spot0: { type: number, description: Internal - underlying at entry. }
+        high: { type: number, description: Internal - best favourable price seen (for trailing). }
+        ex: { type: string, description: Internal - Angel exchange segment of the contract. }
+        tok: { type: string, description: Internal - Angel instrument token. }
+    Position:
+      allOf:
+        - $ref: "#/components/schemas/PositionBase"
+        - type: object
+          required: [pnl]
+          properties:
+            pnl: { type: number, description: Unrealised P&L (Rs). }
+            limit_px: { type: [number, "null"], description: Internal - pending limit exit price. }
+    ClosedTrade:
+      allOf:
+        - $ref: "#/components/schemas/PositionBase"
+        - type: object
+          required: [exit, exit_time, reason, pnl]
+          properties:
+            exit: { type: number }
+            exit_time: { type: string }
+            reason:
+              type: string
+              description: Exit reason.
+              examples: [SL, Target, Trail, Signal flip, Square-off, Manual square-off, Day SL, Day target, Day trail]
+            pnl: { type: number, description: Net P&L after entry and exit charges (Rs). }
+    History:
+      type: object
+      required: [days, trades]
+      properties:
+        days:
+          type: array
+          items: { $ref: "#/components/schemas/DayPnl" }
+        trades:
+          type: array
+          items: { $ref: "#/components/schemas/HistoryTrade" }
+    DayPnl:
+      type: object
+      required: [date, realized, trades, wins, losses, signals, opened, blocked, data_source, updated]
+      properties:
+        date: { type: string, format: date }
+        realized: { type: number }
+        trades: { type: integer }
+        wins: { type: integer }
+        losses: { type: integer }
+        signals: { type: integer }
+        opened: { type: integer }
+        blocked: { type: integer, enum: [0, 1] }
+        data_source: { $ref: "#/components/schemas/DataSource" }
+        updated: { type: string }
+    HistoryTrade:
+      type: object
+      required: [id, exit_date, opt, symbol, tf, dir, qty, entry_time, exit_time, entry, exit, reason, pnl, prem_src, data_source]
+      properties:
+        id: { type: integer }
+        exit_date: { type: string, format: date }
+        opt: { type: string }
+        symbol: { type: string }
+        tf: { $ref: "#/components/schemas/Timeframe" }
+        dir: { type: integer, enum: [-1, 1] }
+        qty: { type: integer }
+        entry_time: { type: string }
+        exit_time: { type: string }
+        entry: { type: number }
+        exit: { type: number }
+        reason: { type: string }
+        pnl: { type: number }
+        prem_src: { type: string, enum: [live, model] }
+        data_source: { $ref: "#/components/schemas/DataSource" }
+    LogDay:
+      type: object
+      required: [days, date, text, truncated]
+      properties:
+        days:
+          type: array
+          description: Selectable dates, newest first.
+          items: { type: string, format: date }
+        date: { type: string, format: date }
+        text: { type: string }
+        truncated: { type: boolean, description: True when only the last 256 KB is returned. }

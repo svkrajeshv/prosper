@@ -18,8 +18,20 @@ Open `http://127.0.0.1:8050`. The existing `start_app.bat` is an alternative
 Windows launcher. The local dashboard does not require a login and listens only
 on the local machine.
 
+### New web app (preview)
+
+A React version of the dashboard is being built in [frontend/](frontend/README.md).
+`start_app.bat` builds it automatically (first run, and again whenever its source
+changes) when Node.js 20+ is installed, then opens `http://127.0.0.1:8050/app/`;
+without Node.js it starts the classic dashboard only. Run `start_app.bat dev` to
+also start the React dev server with instant reload at
+`http://localhost:5173/app/`. To build by hand: `cd frontend; npm ci; npm run build`.
+It currently covers the Dashboard and
+Positions screens and links to the classic dashboard for the rest. Both UIs use
+the same engine and data, so changes in one appear in the other.
+
 The header's data chip is green when Angel data is running (WebSocket connected
-or REST mode) and red when paused, connecting, the market is closed, or the
+or REST mode) and red when connecting, the market is closed, or the
 dashboard is using demo data. Hover over it for the status and last update;
 the chip does not guarantee that the latest market price is fresh.
 
@@ -45,6 +57,18 @@ days. **Delete all logs** removes the application's daily log files after
 confirmation; new events create a new file. Other files are left untouched.
 The logs contain selected application events, not arbitrary third-party or
 console output. Treat them as private: they may include trading information.
+
+## API contract
+
+The JSON API used by the dashboard, and the v1 API (`/api/v1`) for the planned
+React and Android clients, are documented in
+[docs/api-contract.md](docs/api-contract.md) with the OpenAPI spec in
+[docs/openapi.yaml](docs/openapi.yaml). Run the tests with:
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m unittest test_api_v1 test_appservice
+```
 
 ## Azure deployment
 

@@ -1,0 +1,20 @@
+.tab {
+  display: inline-block;
+  padding: 4px 10px;
+  border: 1px solid var(--mantine-color-dark-4);
+  border-radius: var(--mantine-radius-sm);
+  color: var(--mantine-color-text);
+  font-size: var(--mantine-font-size-sm);
+  text-decoration: none;
+  white-space: nowrap;
+
+  &:hover {
+    border-color: var(--mantine-color-dark-2);
+  }
+
+  &[aria-current='page'] {
+    border-color: var(--mantine-color-indigo-4);
+    color: var(--mantine-color-indigo-4);
+    font-weight: 600;
+  }
+}

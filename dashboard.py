@@ -10,7 +10,7 @@ Angel One credentials it trades off live data; otherwise it starts in DEMO mode
 (simulated candles, Telegram/paper sends disabled) so you can try the UI.
 UI changes are saved to dashboard_state.json. Signals/alerts only - no real orders.
 """
-import asyncio, inspect, re, contextlib, copy, hmac, io, json, os, sqlite3, threading, time, zlib
+import asyncio, inspect, re, contextlib, copy, hmac, io, json, math, os, sqlite3, threading, time, zlib
 from collections import deque
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -18,7 +18,9 @@ from urllib.parse import urlsplit
 
 import numpy as np
 import pandas as pd
-from flask import Flask, jsonify, request, Response
+from flask import Flask, jsonify, request, Response, send_file
+from werkzeug.exceptions import HTTPException
+from werkzeug.security import safe_join
 try:
     import websockets                       # pip install websockets
 except ImportError:
@@ -42,7 +44,7 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 CFG, STATE = Path("config.json"), DATA_DIR / "dashboard_state.json"
 lock = threading.RLock()
 alerts, rows = deque(maxlen=100), {}
-status = {"running": True, "msg": "starting", "updated": "-"}
+status = {"msg": "starting", "updated": "-"}
 client = None
 FEED = None
 LOGS = None
@@ -708,17 +710,15 @@ async def engine_async():
             app_logs.logger.error("Angel startup failed; switched to demo: %s", type(e).__name__)
     while True:
         poll = max(0.2, float(S.poll_seconds))
-        if FEED and status["running"]:
+        if FEED:
             with lock:
                 pairs = [(w, w.timeframe or S.timeframe) for w in S.watchlist if w.enabled]
             await FEED.ensure(pairs)
-        if status["running"] and (S.source != "angel" or any_market_open()):
+        if S.source != "angel" or any_market_open():
             status["msg"] = "running" + ((" - websocket live" if FEED.connected else " - websocket connecting") if FEED else "")
             await asyncio.to_thread(cycle)
-        elif status["running"]:
-            status["msg"] = "market closed"
         else:
-            status["msg"] = "paused"
+            status["msg"] = "market closed"
         await asyncio.sleep(poll)          # refresh interval (live candles are already up to date from the WebSocket)
 
 
@@ -762,14 +762,24 @@ def on_error(e):
     import traceback
     traceback.print_exc()
     app_logs.logger.error("Dashboard request failed: %s", type(e).__name__)
+    if request.path.startswith("/api/v1/"):
+        return _problem(500, "Internal server error", type(e).__name__)
     return jsonify(error=f"{type(e).__name__}: {e}"), 500
+
+
+def settings_dict():
+    return {k: getattr(S, k, None) for k in UI_KEYS}
+
+
+def watch_entry(w):
+    return {**vars(w), "row": rows.get(w.symbol)}
 
 
 def build_state():
     with lock:
-        return dict(settings={k: getattr(S, k, None) for k in UI_KEYS}, source=S.source,
+        return dict(settings=settings_dict(), source=S.source,
                     status=status, alerts=list(alerts), paper=paper_summary(),
-                    watch=[{**vars(w), "row": rows.get(w.symbol)} for w in S.watchlist])
+                    watch=[watch_entry(w) for w in S.watchlist])
 
 
 @app.get("/api/state")                     # kept as a fallback for when the WebSocket is not available
@@ -963,14 +973,33 @@ def api_paper():
     return "ok"
 
 
-@app.post("/api/run")
-def api_run():
-    status["running"] = bool(request.json["running"]); return "ok"
-
-
 @app.get("/")
 def index():
     return Response(HTML.replace("__TFS__", json.dumps(list(m.TF_MAP))).replace("__VIEWS__", subviews()), mimetype="text/html")
+
+
+FRONTEND_DIST = Path(__file__).with_name("frontend") / "dist"
+
+
+@app.get("/app")
+@app.get("/app/")
+@app.get("/app/<path:path>")
+def react_app(path=""):
+    """The React UI from frontend/ (build it with `npm run build`). Paths that are not files get
+    index.html so the app's own page routes (/app/positions, ...) work on reload."""
+    index_file = FRONTEND_DIST / "index.html"
+    if not index_file.is_file():
+        return Response("The React app is not built yet. Run: cd frontend; npm ci; npm run build\n",
+                        404, mimetype="text/plain")
+    target = safe_join(str(FRONTEND_DIST), path) if path else None
+    if target and os.path.isfile(target):
+        # Vite puts a content hash in every asset name, so assets can be cached for a long time.
+        return send_file(target, max_age=31536000 if path.startswith("assets/") else 0)
+    if path.startswith("assets/"):
+        return Response("Not found\n", 404, mimetype="text/plain")
+    r = send_file(index_file, max_age=0)
+    r.headers["Cache-Control"] = "no-cache"
+    return r
 
 
 @app.get("/api/history")                   # ?days=30 (max 100): closed trades and day P&L from trade_history.db
@@ -990,6 +1019,323 @@ def sound_alert_js():
     f = Path(__file__).with_name("sound_alert.js")
     js = f.read_text(encoding="utf-8") if f.exists() else "/* sound_alert.js not found next to dashboard.py */"
     return Response(js, mimetype="application/javascript", headers={"Cache-Control": "no-cache"})
+
+
+# ---------------- JSON API v1 (contract: docs/api-contract.md, docs/openapi.yaml) ----------------
+EXCHANGES = ("NSE", "BSE", "MCX")
+SETTING_CHOICES = {"send_on": ("closed", "live"), "direction": ("both", "ce", "pe"), "strategy": ("bb", "macd"),
+                   "sltg_mode": ("pts", "pct"), "expiry_mode": ("Nearest", "Next"), "strike_src": ("live", "signal"),
+                   "mcx_mode": ("options", "futures"), "mcx_fut_contract": ("Nearest", "Next")}
+SETTING_TIMES = ("squareoff", "win_start", "win_end", "mcx_squareoff", "mcx_win_start", "mcx_win_end")
+SETTING_MIN_ONE = ("bb_period", "rsi_period", "macd_fast", "macd_slow", "macd_signal", "macd_entry_bars",
+                   "macd_exit_bars", "st_period")
+SETTING_ANY_SIGN = ("bb_dev", "st_mult", "prem_pct", "opt_delta", "capital")
+RISK_FIELDS = ("sl", "tgt", "trail", "trail_tgt")
+
+
+class ApiError(Exception):
+    def __init__(self, status, title, detail=None, errors=None):
+        super().__init__(title)
+        self.status, self.title, self.detail, self.errors = status, title, detail, errors
+
+
+def _problem(status, title, detail=None, errors=None):
+    """RFC 9457 problem details."""
+    body = {"type": "about:blank", "title": title, "status": status}
+    if detail:
+        body["detail"] = detail
+    if errors:
+        body["errors"] = errors
+    r = jsonify(body)
+    r.status_code, r.mimetype = status, "application/problem+json"
+    return r
+
+
+@app.errorhandler(ApiError)
+def on_api_error(e):
+    return _problem(e.status, e.title, e.detail, e.errors)
+
+
+@app.errorhandler(HTTPException)
+def on_http_error(e):
+    """404 / 405 and other HTTP errors are the client's mistake (bots probing the site, the browser's
+    /favicon.ico request), so answer with their real status and keep them out of the error log."""
+    if request.path.startswith("/api/v1/"):
+        return _problem(e.code, e.name, e.description)
+    if request.path.startswith("/api/"):
+        return jsonify(error=e.description), e.code
+    return e
+
+
+@app.get("/favicon.ico")
+def favicon():
+    icon = FRONTEND_DIST / "favicon.svg"
+    if icon.is_file():
+        return send_file(icon, mimetype="image/svg+xml", max_age=86400)
+    return "", 204
+
+
+@app.before_request
+def protect_api_v1_writes():
+    """The local dashboard has no login, so another website must not be able to change state through it."""
+    if not request.path.startswith("/api/v1/") or request.method in ("GET", "HEAD", "OPTIONS"):
+        return None
+    origin = request.headers.get("Origin")
+    if request.headers.get("Sec-Fetch-Site") == "cross-site" or (
+            origin and urlsplit(origin).netloc.lower() != request.host.lower()):
+        return _problem(403, "Cross-origin request rejected")
+    return None
+
+
+def _json_object():
+    j = request.get_json(silent=True)
+    if not isinstance(j, dict):
+        raise ApiError(422, "Invalid request body", "Send a JSON object with Content-Type: application/json.")
+    return j
+
+
+def _is_int(v):
+    return (isinstance(v, int) and not isinstance(v, bool)) or (isinstance(v, float) and v.is_integer())
+
+
+def _is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _timeframe_value(v):
+    if not isinstance(v, str) or (v and v not in m.TF_MAP):
+        raise ValueError("must be empty (use the default) or one of " + ", ".join(m.TF_MAP))
+    return v
+
+
+def _setting_value(k, v):
+    """Validated value for setting k; raises ValueError with a message for the client."""
+    cur = getattr(S, k)
+    if k in SETTING_TIMES:
+        if not isinstance(v, str) or (v.strip() and not norm(v)):
+            raise ValueError("use HH:MM (24-hour), or empty to switch off")
+        return norm(v) if v.strip() else ""
+    if k == "timeframe":
+        if v not in m.TF_MAP:
+            raise ValueError("must be one of " + ", ".join(m.TF_MAP))
+        return v
+    if k in SETTING_CHOICES:
+        if v not in SETTING_CHOICES[k]:
+            raise ValueError("must be one of " + ", ".join(SETTING_CHOICES[k]))
+        return v
+    if isinstance(cur, bool):
+        if not isinstance(v, bool):
+            raise ValueError("must be true or false")
+        return v
+    if isinstance(cur, int):
+        lo = 1 if k in SETTING_MIN_ONE else 0
+        if not _is_int(v) or v < lo:
+            raise ValueError(f"must be a whole number, {lo} or more")
+        return int(v)
+    if isinstance(cur, float):
+        if not _is_num(v):
+            raise ValueError("must be a number")
+        if k == "poll_seconds":
+            if v <= 0:
+                raise ValueError("must be greater than 0")
+            return max(0.2, float(v))
+        if v < 0 and k not in SETTING_ANY_SIGN:
+            raise ValueError("must be 0 or more")
+        return float(v)
+    if not isinstance(v, str):
+        raise ValueError("must be text")
+    return v
+
+
+def _find_watch(symbol):
+    sym = symbol.strip().upper()
+    for w in S.watchlist:
+        if w.symbol == sym:
+            return w
+    raise ApiError(404, "Symbol not in watchlist", f"{sym} is not in the watchlist")
+
+
+def _from_v0(result):
+    """Re-use a v0 handler, turning its {"error": ...} replies into problem details."""
+    body, code = result if isinstance(result, tuple) else (result, 200)
+    if code >= 400:
+        raise ApiError(code, (body.get_json(silent=True) or {}).get("error", "Request failed"))
+    return body
+
+
+@app.get("/api/v1/meta")
+def v1_meta():
+    return jsonify(timeframes=list(m.TF_MAP), exchanges=list(EXCHANGES), source=S.source)
+
+
+@app.get("/api/v1/state")
+def v1_state():
+    return jsonify(build_state())
+
+
+@app.get("/api/v1/settings")
+def v1_settings():
+    with lock:
+        return jsonify(settings_dict())
+
+
+@app.patch("/api/v1/settings")
+def v1_update_settings():
+    j = _json_object()
+    if not j:
+        raise ApiError(422, "No settings given")
+    errors, new = {}, {}
+    with lock:
+        for k, v in j.items():
+            if k not in UI_KEYS:
+                errors[k] = "unknown setting"
+                continue
+            try:
+                new[k] = _setting_value(k, v)
+            except ValueError as e:
+                errors[k] = str(e)
+        if errors:
+            raise ApiError(422, "Invalid settings", errors=errors)
+        for k, v in new.items():
+            setattr(S, k, v)
+        save()
+        return jsonify(settings_dict())
+
+
+@app.get("/api/v1/watchlist")
+def v1_watchlist():
+    with lock:
+        return jsonify([watch_entry(w) for w in S.watchlist])
+
+
+@app.post("/api/v1/watchlist")
+def v1_add_watch():
+    j = _json_object()
+    errors = {k: "unknown field" for k in j if k not in ("symbol", "exchange", "timeframe")}
+    sym, ex = j.get("symbol"), j.get("exchange", "NSE")
+    if not isinstance(sym, str) or not sym.strip():
+        errors["symbol"] = "required, e.g. NIFTY"
+    if ex not in EXCHANGES:
+        errors["exchange"] = "must be one of " + ", ".join(EXCHANGES)
+    try:
+        tf = _timeframe_value(j.get("timeframe", ""))
+    except ValueError as e:
+        errors["timeframe"] = str(e)
+    if errors:
+        raise ApiError(422, "Invalid watchlist item", errors=errors)
+    sym = sym.strip().upper()
+    with lock:
+        if any(w.symbol == sym for w in S.watchlist):
+            raise ApiError(409, "Already in watchlist", f"{sym} is already in the watchlist")
+        it = m.WatchItem(sym, ex, timeframe=tf); it.enabled = True; it.lots = 0
+        S.watchlist.append(it)
+        save()
+        return jsonify(vars(it)), 201
+
+
+@app.patch("/api/v1/watchlist/<symbol>")
+def v1_update_watch(symbol):
+    j = _json_object()
+    if not j:
+        raise ApiError(422, "No changes given")
+    errors, new = {}, {}
+    for k, v in j.items():
+        try:
+            if k == "enabled":
+                if not isinstance(v, bool):
+                    raise ValueError("must be true or false")
+            elif k == "lots":
+                if not _is_int(v) or v < 0:
+                    raise ValueError("must be a whole number, 0 or more (0 = default lots)")
+                v = int(v)
+            elif k == "timeframe":
+                v = _timeframe_value(v)
+            elif k in RISK_FIELDS:
+                if v is not None and (not _is_num(v) or v < 0):
+                    raise ValueError("must be a number, 0 or more, or null to use the default")
+                v = None if v is None else float(v)
+            else:
+                raise ValueError("unknown field")
+            new[k] = v
+        except ValueError as e:
+            errors[k] = str(e)
+    if errors:
+        raise ApiError(422, "Invalid watchlist change", errors=errors)
+    with lock:
+        w = _find_watch(symbol)
+        for k, v in new.items():
+            setattr(w, k, v)
+        save()
+        return jsonify(vars(w))
+
+
+@app.delete("/api/v1/watchlist/<symbol>")
+def v1_remove_watch(symbol):
+    with lock:
+        w = _find_watch(symbol)
+        S.watchlist.remove(w); rows.pop(w.symbol, None)
+        save()
+    return "", 204
+
+
+@app.get("/api/v1/alerts")
+def v1_alerts():
+    with lock:
+        return jsonify(list(alerts))
+
+
+@app.get("/api/v1/paper")
+def v1_paper():
+    with lock:
+        return jsonify(paper_summary())
+
+
+@app.post("/api/v1/paper/positions/<key>/close")
+def v1_close_position(key):
+    with lock:
+        if key not in P["pos"]:
+            raise ApiError(404, "Position not found", f"No open paper position {key}")
+        close_pos(key, "Manual square-off", datetime.now(m.IST).strftime("%Y-%m-%d %H:%M:%S"))
+        paper_save()
+        return jsonify(paper_summary())
+
+
+@app.post("/api/v1/paper/close-all")
+def v1_close_all():
+    with lock:
+        close_all("Manual square-off")
+        paper_save()
+        return jsonify(paper_summary())
+
+
+@app.post("/api/v1/paper/reset")
+def v1_reset_paper():
+    with lock:
+        P.update(fresh()); _ptrade.clear()
+        paper_save()
+        return jsonify(paper_summary())
+
+
+@app.get("/api/v1/engine")
+def v1_engine():
+    return jsonify({**status, "source": S.source})
+
+
+@app.get("/api/v1/history")
+def v1_history():
+    return api_history()
+
+
+@app.get("/api/v1/logs")
+def v1_logs():
+    return _from_v0(api_logs())
+
+
+@app.delete("/api/v1/logs")
+def v1_delete_logs():
+    if LOGS is None:
+        raise ApiError(503, "Application logging is not initialized")
+    return jsonify(deleted=LOGS.delete())
 
 
 HTML = r"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
@@ -1025,7 +1371,7 @@ td{padding:8px 6px;border-top:1px solid var(--bd);white-space:nowrap}
 .tabs{display:flex;flex-wrap:nowrap;gap:8px;margin-left:auto}.tabs button[aria-selected=true]{border-color:#7ea2ff;color:#7ea2ff;font-weight:600}.mut{color:var(--mut)}
 </style>
 <div class=top><h1>Prosper</h1><span id=src class="chip sell" role=status aria-label="Data status: starting">Data starting</span>
-<button id=runbtn>Pause</button><button id=togside>◀ Hide panel</button><button id=sqall style="color:var(--r)">⏹ Square off all</button><button id=reset2>Reset paper account</button><div class=tabs><button id=tab-main aria-selected=true>Dashboard</button><button id=tab-pos aria-selected=false>📌 Positions</button><button id=tab-pnl aria-selected=false>💰 P&amp;L</button><button id=tab-set aria-selected=false>⚙ Settings</button><button id=tab-logs aria-selected=false>Logs</button></div></div>
+<button id=togside>◀ Hide panel</button><button id=sqall style="color:var(--r)">⏹ Square off all</button><button id=reset2>Reset paper account</button><div class=tabs><button id=tab-main aria-selected=true>Dashboard</button><button id=tab-pos aria-selected=false>📌 Positions</button><button id=tab-pnl aria-selected=false>💰 P&amp;L</button><button id=tab-set aria-selected=false>⚙ Settings</button><button id=tab-logs aria-selected=false>Logs</button></div></div>
 <div id=warn role=alert style="color:var(--r);font-weight:600"></div><div id=msg role=status style="color:var(--r)"></div>
 <div id=v-main>
 <div class=kpis id=kpi></div>
@@ -1077,7 +1423,6 @@ $("add").onclick=async()=>{const sy=$("ns").value.trim();if(!sy){$("wmsg").textC
  const r=await (await post("/api/watch",{action:"add",symbol:sy,exchange:$("nex").value,timeframe:$("ntf").value})).text();
  $("wmsg").textContent=r=="ok"?"":r;if(r=="ok")$("ns").value="";load()};
 $("ns").onkeydown=e=>{if(e.key=="Enter")$("add").click()};
-$("runbtn").onclick=async()=>{await post("/api/run",{running:$("runbtn").textContent=="Resume"});load()};
 const doReset=async()=>{if(confirm("Clear all paper positions and trade history?")){await post("/api/paper",{action:"reset"});load()}};
 $("sqall").onclick=async()=>{if(confirm("Square off ALL open paper positions now?")){await post("/api/paper",{action:"squareoff"});load()}};const setSide=h=>{$("side").style.display=h?"none":"";$("grid").style.gridTemplateColumns=h?"minmax(0,1fr)":"";$("togside").textContent=h?"▶ Show panel":"◀ Hide panel";try{localStorage.setItem("hideSide",h?"1":"")}catch(e){}};
 $("togside").onclick=()=>setSide($("side").style.display!=="none");
@@ -1126,7 +1471,7 @@ function tradeSounds(p){   // entry = new open position, exit = new closed trade
  if(newTr.length){const net=newTr.reduce((a,x)=>a+x.pnl,0);setTimeout(()=>net>=0?TradeSound.exitProfit():TradeSound.exitLoss(),newPos.length?600:0)}}
 function beep(){try{const c=new AudioContext(),o=c.createOscillator();o.connect(c.destination);o.frequency.value=880;o.start();o.stop(c.currentTime+.25)}catch(e){}}
 function setDataStatus(s){
- const src=$("src"),live=s.source==="angel"&&s.status.running&&["running","running - websocket live"].includes(s.status.msg);
+ const src=$("src"),live=s.source==="angel"&&["running","running - websocket live"].includes(s.status.msg);
  const name=s.source==="angel"?"Angel":s.source==="demo"?"Demo":s.source.toUpperCase();
  const detail=name+" Data: "+s.status.msg+"; last update "+s.status.updated;
  src.textContent=name+" Data";src.className="chip "+(live?"buy":"sell");
@@ -1140,7 +1485,7 @@ function render(s){$("warn").textContent=s.status.warn||"";
  document.querySelectorAll("#mcxfut button").forEach(b=>b.setAttribute("aria-pressed",b.dataset.c==s.settings.mcx_fut_contract));$("mcxfutwrap").style.display=s.settings.mcx_mode=="futures"?"flex":"none";
  const mw=$("macd_sw");if(mw&&document.activeElement!==mw)mw.checked=s.settings.strategy=="macd";
  if(first){first=false;seen=s.alerts.length}
- setDataStatus(s);$("msg").textContent="";$("runbtn").textContent=s.status.running?"Pause":"Resume";
+ setDataStatus(s);$("msg").textContent="";
  $("note").textContent=s.source=="demo"?"Demo mode: simulated prices, Telegram sends disabled.":"";
  if(!document.activeElement.closest("#wl")){$("wl").innerHTML=s.watch.map(w=>{const r=w.row||{};
   const stc=!r.st||r.st=="OFF"?chip("OFF","off"):chip(r.st,r.st=="UP"?"buy":"sell"),mc=r.hist==null?"-":`${r.hist} ${chip(r.hbar,r.hbar=="dark"?(r.hist>0?"buy":"sell"):r.hbar=="light"?"warn":"off")}`;
