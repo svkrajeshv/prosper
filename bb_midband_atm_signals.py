@@ -642,11 +642,12 @@ def play_sound(path: str) -> None:
         print("\a", end="")
 
 
-def send_telegram(s: Settings, msg: str) -> None:
+def send_telegram(s: Settings, msg: str) -> bool | None:
+    """True = accepted by Telegram, False = failed (worth retrying), None = not configured (skipped)."""
     if not s.bot_token or s.bot_token.startswith("PASTE") or not s.chat_id:
         print("[telegram] bot token / chat id not set - skipped")
         logger.warning("Telegram send skipped: bot token or chat ID not configured")
-        return
+        return None
     started = time.monotonic()
     try:
         r = requests.post(f"https://api.telegram.org/bot{s.bot_token}/sendMessage",
@@ -654,11 +655,13 @@ def send_telegram(s: Settings, msg: str) -> None:
         if not r.ok:
             print(f"[telegram] error {r.status_code}: {r.text}")
             logger.warning("Telegram send failed: HTTP %s, elapsed=%.3fs", r.status_code, time.monotonic() - started)
-        else:
-            logger.info("Telegram accepted signal, elapsed=%.3fs", time.monotonic() - started)
+            return False
+        logger.info("Telegram accepted signal, elapsed=%.3fs", time.monotonic() - started)
+        return True
     except requests.RequestException as e:
         print(f"[telegram] failed: {e}")
         logger.warning("Telegram send failed: %s, elapsed=%.3fs", type(e).__name__, time.monotonic() - started)
+        return False
 
 
 def send_paper(s: Settings, under: str, action: str, px: str, strike: str, tm: str) -> None:
@@ -678,12 +681,147 @@ def send_paper(s: Settings, under: str, action: str, px: str, strike: str, tm: s
 
 _sent: dict[str, str] = {}    # "<channel>|<symbol>|<tf>" -> "BUY_<time>"
 
+# ----------------------------------------------------------------------------
+# Telegram EXIT messages for signals already sent to Telegram.
+# Open signals are kept per "<exchange>|<symbol>|<tf>" so segments / indices never share state,
+# and each EXIT repeats the exact option of its own signal.
+# ----------------------------------------------------------------------------
+
+TIME_FMT = "%Y-%m-%d %H:%M:%S"
+EXIT_RETRY_SECONDS = 30
+_open_lock = threading.RLock()
+_open: dict[str, list[dict]] | None = None      # None = not loaded from disk yet
+_exit_retry_at: dict[tuple, float] = {}
+_SIG_FIELDS = {"side", "symbol", "exchange", "option", "time"}
+
+
+def open_signals_path() -> Path:
+    return data_directory() / "telegram_open_signals.json"
+
+
+def _open_signals() -> dict[str, list[dict]]:
+    global _open
+    if _open is None:
+        _open = {}
+        path = open_signals_path()
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("not an object")
+            _open = {str(k): [x for x in v if isinstance(x, dict) and _SIG_FIELDS <= x.keys()]
+                     for k, v in raw.items() if isinstance(v, list)}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as e:
+            logger.warning("Open Telegram signals could not be loaded (%s); starting empty", type(e).__name__)
+            try:
+                path.replace(path.with_suffix(".corrupt"))
+            except OSError:
+                pass
+    return _open
+
+
+def _save_open() -> None:
+    path = open_signals_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({k: v for k, v in (_open or {}).items() if v}, indent=1), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as e:
+        logger.warning("Open Telegram signals could not be saved: %s", type(e).__name__)
+
+
+def open_signals() -> list[dict]:
+    with _open_lock:
+        return [dict(x) for v in _open_signals().values() for x in v]
+
+
+def _track_open(key: str, sig: dict) -> None:
+    with _open_lock:
+        book = _open_signals().setdefault(key, [])
+        if any(x["side"] == sig["side"] and x["option"] == sig["option"] for x in book):
+            return                       # the same option is already open: one EXIT will cover it
+        book.append(sig)
+        _save_open()
+
+
+def _send_exit(s: Settings, sig: dict, exit_time: str, reason: str) -> bool:
+    """True when the open signal is finished (sent, or Telegram not configured); False keeps it for a retry."""
+    rk = (sig["exchange"], sig["symbol"], sig["side"], sig["option"], sig["time"])
+    if time.monotonic() < _exit_retry_at.get(rk, 0):
+        return False
+    sent = send_telegram(s, f"{sig['side']} EXIT\n{sig['symbol']}\nOption: {sig['option']}\nTime: {exit_time}")
+    if sent is False:
+        _exit_retry_at[rk] = time.monotonic() + EXIT_RETRY_SECONDS
+        logger.warning("Exit not delivered, will retry: %s symbol=%r option=%s reason=%s",
+                       sig["side"], sig["symbol"], sig["option"], reason)
+        return False
+    _exit_retry_at.pop(rk, None)
+    print(f"[EXIT] {sig['side']} {sig['symbol']} {sig['option']} ({reason}) at {exit_time}")
+    logger.info("Exit signal: %s symbol=%r option=%s signal_time=%s exit_time=%s reason=%s",
+                sig["side"], sig["symbol"], sig["option"], sig["time"], exit_time, reason)
+    return True
+
+
+def _process_exits(d: pd.DataFrame, s: Settings, key: str, pos: int) -> None:
+    """Exit an open signal on the first evaluated candle AFTER its signal candle that shows an
+    opposite signal or the strategy's own exit flag (Supertrend flip / MACD light bars)."""
+    with _open_lock:
+        sigs = _open_signals().get(key)
+        if not sigs:
+            return
+        times = np.asarray(pd.DatetimeIndex(d.index).strftime(TIME_FMT))
+        last = len(d) + pos                                  # evaluated candle (closed or live)
+        none = np.zeros(len(d), bool)
+        col = lambda c: d[c].to_numpy(dtype=bool) if c in d.columns else none
+        keep, changed = [], False
+        for sig in sigs:
+            is_buy = sig["side"] == "BUY"
+            opp, flag = (col("sell"), col("x_long")) if is_buy else (col("buy"), col("x_short"))
+            start = int(np.searchsorted(times, sig["time"], side="right"))
+            hits = np.flatnonzero((opp | flag)[start:last + 1])
+            if not len(hits):
+                keep.append(sig)
+                continue
+            i = start + int(hits[0])
+            why = d.iloc[i].get("x_why_l" if is_buy else "x_why_s", "") if flag[i] else ""
+            reason = "Opposite signal" if opp[i] else (str(why) or "Strategy exit")
+            if _send_exit(s, sig, times[i], reason):
+                changed = True
+            else:
+                keep.append(sig)
+        if changed:
+            _open_signals()[key] = keep
+            _save_open()
+
+
+def square_off_signals(s: Settings, due, exit_time: str) -> None:
+    """Send EXIT for every open Telegram signal for which due(exchange, signal_time) is True."""
+    if not s.tg_on:
+        return
+    with _open_lock:
+        book, changed = _open_signals(), False
+        for key, sigs in list(book.items()):
+            keep = []
+            for sig in sigs:
+                if due(sig["exchange"], sig["time"]) and _send_exit(s, sig, exit_time, "Square-off"):
+                    changed = True
+                else:
+                    keep.append(sig)
+            book[key] = keep
+        if changed:
+            _save_open()
+
 
 def process_latest(d: pd.DataFrame, s: Settings, item: WatchItem, tf: str,
                    under: str) -> None:
     pos = -2 if s.send_on == "closed" else -1     # Ref(x,-1) vs Ref(x,0) in the AFL
     if len(d) < abs(pos):
         return
+    open_key = f"{item.exchange}|{item.symbol}|{tf}"
+    if s.tg_on:                                   # exits first, so an opposite signal reads EXIT then SIGNAL
+        _process_exits(d, s, open_key, pos)
     row = d.iloc[pos]
     if not (row["buy"] or row["sell"]):
         return
@@ -716,7 +854,9 @@ def process_latest(d: pd.DataFrame, s: Settings, item: WatchItem, tf: str,
         play_sound(s.sound_file)
 
     if s.tg_on and first_time("tg"):
-        send_telegram(s, f"{side} SIGNAL\n{item.symbol}\nOption: {option_sym}\nTime: {sig_time}")
+        if send_telegram(s, f"{side} SIGNAL\n{item.symbol}\nOption: {option_sym}\nTime: {sig_time}"):
+            _track_open(open_key, {"side": side, "symbol": item.symbol, "exchange": item.exchange,
+                                   "option": option_sym, "time": sig_time})
 
     if s.paper_on and first_time("paper"):
         send_paper(s, under, side, px, strike, sig_time)

@@ -15,6 +15,7 @@ from jsonschema import Draft202012Validator
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 
+import auth
 import bb_midband_atm_signals as signals
 import dashboard
 
@@ -50,11 +51,15 @@ class ApiV1Tests(unittest.TestCase):
                   patch.dict(dashboard.rows, clear=True),
                   patch.dict(dashboard.status, {"msg": "test", "updated": "-"}, clear=True),
                   patch.dict(dashboard._ptrade, clear=True),
-                  patch.dict(dashboard._xdone, clear=True)):
+                  patch.dict(dashboard._xdone, clear=True),
+                  patch.object(dashboard, "AUTH", auth.Auth(data / "auth.json")),
+                  patch.dict("os.environ", {"PROSPER_ADMIN_PASSWORD": "test-password-not-a-secret"})):
             p.start()
             self.addCleanup(p.stop)
         dashboard.db_init()
         self.client = dashboard.app.test_client()
+        with self.client.session_transaction() as s:
+            s["auth"] = dashboard.AUTH.session_data()
 
     def assertMatches(self, schema, instance):
         self.assertEqual(schema_errors(schema, instance), [])

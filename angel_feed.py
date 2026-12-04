@@ -11,6 +11,7 @@ NOTE: Angel One uses a plain WebSocket (not SignalR). Prices arrive in paise (x1
 """
 import asyncio
 import threading
+import time
 
 import pandas as pd
 from app_logs import logger
@@ -64,10 +65,11 @@ class LiveFeed:
         self.dirty = asyncio.Event()
         self.lock = threading.Lock()
         self.builders: dict = {}      # (symbol, tf) -> CandleBuilder
-        self.tokmap: dict = {}        # ws token -> [(symbol, tf)]
+        self.tokmap: dict = {}        # (exchange_type, ws token) -> [(symbol, tf)]
         self.subs: set = set()        # (exchange_type, ws token)
         self.errors: dict = {}
         self.ltp: dict = {}           # (exchange_type, ws token) -> last price (option premiums too)
+        self.ltp_at: dict = {}        # monotonic receipt time
         self.connected = self.opened = self.reseed = False
         self.sws = None
 
@@ -81,7 +83,9 @@ class LiveFeed:
         sws = SmartWebSocketV2(c.auth_token, c.cred["api_key"], c.cred["client_id"], c.feed_token)
 
         def on_open(ws):
-            self.connected = self.opened = True
+            with self.lock:
+                self.ltp_at.clear()
+                self.connected = self.opened = True
             logger.info("Angel WebSocket connected")
             self._subscribe(sws, set(self.subs))
 
@@ -89,7 +93,8 @@ class LiveFeed:
             self.loop.call_soon_threadsafe(self.q.put_nowait, msg)
 
         def on_down(*a):
-            self.connected = False
+            with self.lock:
+                self.connected = False
             logger.warning("Angel WebSocket disconnected")
 
         sws.on_open, sws.on_data, sws.on_error, sws.on_close = on_open, on_data, on_down, on_down
@@ -129,14 +134,14 @@ class LiveFeed:
                 tok, px = str(msg.get("token", "")).strip('"'), msg.get("last_traded_price")
                 if px is None:
                     continue
-                self.ltp[(int(msg.get("exchange_type") or 0), tok)] = float(px) / 100.0
-                if tok not in self.tokmap:
-                    continue
+                tick_key = (int(msg.get("exchange_type") or 0), tok)
                 ms = msg.get("exchange_timestamp")
                 ts = (pd.Timestamp(ms, unit="ms", tz="UTC").tz_convert(IST) if ms
                       else pd.Timestamp.now(tz=IST))
                 with self.lock:
-                    for key in self.tokmap[tok]:
+                    self.ltp[tick_key] = float(px) / 100.0
+                    self.ltp_at[tick_key] = time.monotonic()
+                    for key in self.tokmap.get(tick_key, ()):
                         self.builders[key].tick(float(px) / 100.0, ts)
                 self.dirty.set()
             except Exception as e:
@@ -159,7 +164,7 @@ class LiveFeed:
                 wt, et = ws_token(tok), EXCH_TYPE.get(ex, 1)
                 with self.lock:
                     self.builders[key] = CandleBuilder(tf, seed, ex)
-                    self.tokmap.setdefault(wt, []).append(key)
+                    self.tokmap.setdefault((et, wt), []).append(key)
                 self.errors.pop(key, None)
                 logger.info("Live feed ready: symbol=%r timeframe=%s", it.symbol, tf)
                 if (et, wt) not in self.subs:
@@ -181,8 +186,18 @@ class LiveFeed:
             if self.connected and self.sws:
                 try:
                     self._subscribe(self.sws, {k})
-                except Exception:
-                    pass
+                except Exception as e:
+                    self.subs.discard(k)
+                    logger.warning("Angel subscription failed: exchange=%s error=%s", exch, type(e).__name__)
+
+    def price(self, exch: str, token: str, max_age: float = 10.0) -> float | None:
+        """Return a recent streamed price only while the feed is connected."""
+        key = (EXCH_TYPE.get(exch, 2), ws_token(token))
+        with self.lock:
+            received = self.ltp_at.get(key)
+            if not self.connected or received is None or time.monotonic() - received > max_age:
+                return None
+            return self.ltp.get(key)
 
     async def wait_dirty(self, timeout: float) -> None:
         try:

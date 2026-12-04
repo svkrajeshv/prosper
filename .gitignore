@@ -16,6 +16,10 @@
 /dashboard_state.json
 /paper_state.json
 /scrip_master.json
+/telegram_open_signals.*
+/auth.json
+/auth.tmp
+/.prosper_secret
 *.db
 *.db-*
 *.sqlite

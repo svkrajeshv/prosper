@@ -37,10 +37,14 @@ settings file contains credentials; keep it private and do not deploy it.
    | Name | Value |
    | --- | --- |
    | `SCM_DO_BUILD_DURING_DEPLOYMENT` | `true` |
-   | `PROSPER_DASHBOARD_PASSWORD` | A long, unique random password |
+   | `PROSPER_ADMIN_PASSWORD` | A long, unique random password |
    | `WEB_CONCURRENCY` | `1` |
 
-   The dashboard login username is `dashboard`. Keep the password private. For
+   The dashboard login username is `admin` (or `PROSPER_ADMIN_USERNAME`). This
+   setting only creates the first account; later password changes and Telegram
+   resets are stored in `/home/prosper/auth.json`. The older
+   `PROSPER_DASHBOARD_PASSWORD` setting is still accepted in its place. Keep the
+   password private. For
    Linux app settings, escape special characters as required by the operating
    system; see Microsoft's [app settings guidance](https://learn.microsoft.com/en-us/azure/app-service/configure-common#configure-app-settings).
 3. For live Angel One data, add these four settings individually with their
@@ -52,7 +56,8 @@ settings file contains credentials; keep it private and do not deploy it.
    enable an integration; the dashboard settings must also enable it.
 5. After adding all entries, select **Apply** on the **Environment variables**
    page as well and confirm any restart prompt. Changing app settings restarts
-   the app. A missing dashboard password prevents the Azure app from starting.
+   the app. Without a dashboard password (or an existing `auth.json`) the Azure
+   app does not start; the published default password is never used on Azure.
 
 If the portal rejects a name, select the entire **Name** field, delete it, and
 type the name again without leading or trailing spaces or invisible characters.
@@ -92,15 +97,19 @@ Do not share setting values or screenshots showing secrets. The local
    The deployment uploads `frontend/dist` and excludes `frontend/node_modules`
    (see `appService.zipIgnorePattern` in `.vscode/settings.example.json`; add the
    `frontend/node_modules{,/**}` entry to an existing `settings.json` if it is
-   missing, or about 160 MB of build tools is uploaded).
+   missing, or about 160 MB of build tools is uploaded). Before deploying, also
+   add `auth.json`, `auth.tmp`, `.prosper_secret`, and `telegram_open_signals.*`
+   to an existing `appService.zipIgnorePattern` in `.vscode/settings.json`.
+   These local account, session-key and signal files must not be uploaded.
+   The example settings include these exclusions.
 2. In VS Code, press **Ctrl+Shift+P**, run **Azure App Service: Deploy to Web
    App...**, and select this project folder if prompted. Alternatively,
    right-click the project folder in Explorer or the web app in the Azure
    **Resources** view and select **Deploy to Web App...**.
    Choose the correct subscription and app, then confirm. This replaces the
    existing app's deployed files.
-3. Wait for deployment to finish and select **Browse Website**. Sign in with
-   username `dashboard` and the password configured above. The new web app is
+3. Wait for deployment to finish and select **Browse Website**. Sign in on the
+   login page with username `admin` and the password configured above. The new web app is
    at `/app/` on the same site and uses the same login.
 4. Verify that the dashboard updates and, if live credentials were configured,
    check the displayed source and warnings. Review App Service deployment and
@@ -182,7 +191,7 @@ Then create and configure the app:
 ```
 
 Before deploying Prosper to the new app, set
-`PROSPER_DASHBOARD_PASSWORD` and any required integration settings through
+`PROSPER_ADMIN_PASSWORD` and any required integration settings through
 **Settings > Environment variables**, as described above. Then deploy from
 VS Code, selecting the new app. Azure may generate a hostname with a unique
 suffix; use the hostname printed by the command.

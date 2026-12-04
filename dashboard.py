@@ -13,12 +13,14 @@ UI changes are saved to dashboard_state.json. Signals/alerts only - no real orde
 import asyncio, inspect, re, contextlib, copy, hmac, io, json, math, os, sqlite3, threading, time, zlib
 from collections import deque
 from datetime import date, datetime, timedelta
+from html import escape
+from http.cookies import SimpleCookie
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import numpy as np
 import pandas as pd
-from flask import Flask, jsonify, request, Response, send_file
+from flask import Flask, g, jsonify, redirect, request, Response, send_file, session
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import safe_join
 try:
@@ -28,6 +30,7 @@ except ImportError:
 
 import bb_midband_atm_signals as m
 import app_logs
+import auth
 try:
     import telegram_notifier as tn     # entry / exit / daily-summary Telegram messages
 except Exception as _e:                # missing file or bad config.json: dashboard still runs
@@ -438,7 +441,9 @@ def unit_qty(it, under, ct):
 
 def mark_prem(pos, spot):
     if pos.get("src") == "live":
-        lt = FEED.ltp.get((af.EXCH_TYPE.get(pos["ex"], 2), af.ws_token(pos["tok"]))) if FEED else None
+        if FEED:
+            FEED.watch(pos["ex"], pos["tok"])
+        lt = FEED.price(pos["ex"], pos["tok"]) if FEED else None
         if lt is None and client and time.time() - pos.get("mt", 0) > 10:
             pos["mt"] = time.time()
             try:
@@ -684,10 +689,28 @@ def cycle():
             if _cycle_errors.get((it.symbol, tf)) != error:
                 _cycle_errors[(it.symbol, tf)] = error
                 app_logs.logger.warning("Signal processing failed: symbol=%r timeframe=%s error=%s", it.symbol, tf, error)
+    if s.tg_on:
+        tg_square_off(s)
     if S.paper_enabled:
         with lock:
             paper_day_check()
     status["updated"] = datetime.now(m.IST).strftime("%H:%M:%S")
+
+
+def tg_square_off(s):
+    """Telegram EXIT for signals still open at their market's square-off time (or left over from an
+    earlier day), so nothing is carried overnight. A blank square-off time disables this for that market."""
+    now = datetime.now(m.IST)
+    today, n = now.strftime("%Y-%m-%d"), now.strftime("%H:%M")
+
+    def due(exch, sig_time):
+        sq = norm(s.mcx_squareoff if exch == "MCX" else s.squareoff)
+        return bool(sq) and (sig_time[:10] < today or n >= sq)
+
+    try:
+        m.square_off_signals(s, due, now.strftime(m.TIME_FMT))
+    except Exception as e:
+        app_logs.logger.warning("Telegram square-off exits failed: %s", type(e).__name__)
 
 
 def any_market_open():
@@ -734,26 +757,171 @@ def engine():
 app = Flask(__name__)
 
 
+AUTH = auth.Auth(DATA_DIR / "auth.json", IS_AZURE)
+app.secret_key = auth.secret_key(DATA_DIR)
+app.config.update(SESSION_COOKIE_NAME="prosper_session", SESSION_COOKIE_HTTPONLY=True,
+                  SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=IS_AZURE,
+                  PERMANENT_SESSION_LIFETIME=timedelta(hours=auth.SESSION_HOURS))
+PUBLIC_PATHS = {"/login", "/forgot", "/reset", "/favicon.ico"}
+ACCOUNT_PATHS = {"/account", "/logout"}
+
+
+def same_origin():
+    origin = request.headers.get("Origin")
+    if request.headers.get("Sec-Fetch-Site") == "cross-site":
+        return False
+    if origin:
+        o = urlsplit(origin)
+        return o.scheme in (("https",) if IS_AZURE else ("http", "https")) and o.netloc.lower() == request.host.lower()
+    return True
+
+
+def _deny(status, text):
+    if request.path.startswith("/api/v1/"):
+        return _problem(status, text)
+    if request.path.startswith("/api/"):
+        return jsonify(error=text), status
+    return Response(text, status, mimetype="text/plain")
+
+
 @app.before_request
-def protect_azure_dashboard():
-    if not IS_AZURE:
+def require_login():
+    """Every page, API and asset needs a signed-in session, except the login / reset pages."""
+    if request.method not in ("GET", "HEAD", "OPTIONS") and not same_origin():
+        return _deny(403, "Cross-origin request rejected")
+    if request.path in PUBLIC_PATHS:
         return None
-    password = os.getenv("PROSPER_DASHBOARD_PASSWORD", "")
-    auth = request.authorization
-    if not password or auth is None or auth.type.lower() != "basic" or not (
-        hmac.compare_digest((auth.username or "").encode(), b"dashboard")
-        and hmac.compare_digest((auth.password or "").encode(), password.encode())
-    ):
-        return Response("Authentication required", 401,
-                        {"WWW-Authenticate": 'Basic realm="Prosper", charset="UTF-8"'})
-    if request.method not in ("GET", "HEAD", "OPTIONS"):
-        origin = request.headers.get("Origin")
-        if request.headers.get("Sec-Fetch-Site") == "cross-site" or (
-            origin and (urlsplit(origin).scheme != "https"
-                        or urlsplit(origin).netloc.lower() != request.host.lower())
-        ):
-            return Response("Cross-origin request rejected", 403)
+    user = AUTH.valid(session.get("auth"))
+    if user is None:
+        session.pop("auth", None)
+        if request.path.startswith("/api/"):
+            return _deny(401, "Login required")
+        return redirect("/login?" + urlencode({"next": request.full_path.rstrip("?")}))
+    g.user = user
+    if user.get("must_change") and request.path not in ACCOUNT_PATHS:
+        if request.path.startswith("/api/"):
+            return _deny(403, "Password change required")
+        return redirect("/account")
     return None
+
+
+def _start_session(data):
+    session.clear()
+    session["auth"] = data
+    session.permanent = True
+
+
+def _safe_next(target):
+    target = target or "/"
+    return target if target.startswith("/") and not target.startswith(("//", "/\\")) else "/"
+
+
+def auth_page(title, body, msg="", ok=False):
+    note = f'<p class="note {"ok" if ok else "bad"}" role=alert>{escape(msg)}</p>' if msg else ""
+    page = (AUTHHTML.replace("__CSS__", CSS).replace("__TITLE__", escape(title))
+            .replace("__MSG__", note).replace("__BODY__", body))
+    r = Response(page, mimetype="text/html")
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+def _pw_fields(current=False):
+    cur = ('<label>Current password<input type=password name=current autocomplete=current-password required></label>'
+           if current else "")
+    return (cur + f'<label>New password<input type=password name=password autocomplete=new-password '
+            f'minlength={auth.MIN_PASSWORD_LENGTH} required></label>'
+            '<label>Confirm new password<input type=password name=confirm autocomplete=new-password required></label>')
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login_page():
+    nxt = _safe_next(request.values.get("next"))
+    form = ('<form method=post><input type=hidden name=next value="' + escape(nxt) + '">'
+            '<label>Username<input name=username autocomplete=username required autofocus></label>'
+            '<label>Password<input type=password name=password autocomplete=current-password required></label>'
+            '<button type=submit>Sign in</button></form><p><a href="/forgot">Forgot password?</a></p>')
+    if request.method == "GET":
+        if AUTH.valid(session.get("auth")):
+            return redirect(nxt)
+        return auth_page("Sign in", form)
+    who = request.remote_addr or "?"
+    wait = AUTH.locked(who)
+    if wait:
+        return auth_page("Sign in", form, f"Too many failed attempts. Try again in {wait} seconds."), 429
+    data = AUTH.login(request.form.get("username", ""), request.form.get("password", ""), who)
+    if data is None:
+        return auth_page("Sign in", form, "Wrong username or password."), 401
+    _start_session(data)
+    return redirect("/account" if AUTH.user().get("must_change") else nxt)
+
+
+@app.post("/logout")
+def logout():
+    app_logs.logger.info("User %r signed out", g.user["username"])
+    session.clear()
+    return redirect("/login")
+
+
+@app.route("/account", methods=["GET", "POST"])
+def account_page():
+    first = bool(g.user.get("must_change"))
+    hint = ("You are using the default password. Choose a new one to continue." if first else "")
+    form = ('<form method=post>' + _pw_fields(current=True) + '<button type=submit>Change password</button></form>'
+            + ("" if first else '<p><a href="/">Back to dashboard</a></p>'))
+    if request.method == "GET":
+        return auth_page("Change password", form, hint, ok=True)
+    who = request.remote_addr or "?"
+    if AUTH.locked(who) or not AUTH.check_password(request.form.get("current", "")):
+        AUTH.login(g.user["username"], request.form.get("current", ""), who)   # counts the failure
+        return auth_page("Change password", form, "Current password is wrong."), 400
+    pw = request.form.get("password", "")
+    problem = AUTH.password_problem(pw, request.form.get("confirm", ""))
+    if problem:
+        return auth_page("Change password", form, problem), 400
+    _start_session(AUTH.set_password(pw))
+    return redirect("/")
+
+
+@app.route("/forgot", methods=["GET", "POST"])
+def forgot_page():
+    form = ('<p>A 6-digit reset code will be sent to the Telegram chat of the dashboard bot.</p>'
+            '<form method=post><label>Username<input name=username autocomplete=username required autofocus></label>'
+            '<button type=submit>Send code to Telegram</button></form><p><a href="/login">Back to sign in</a></p>')
+    if request.method == "GET":
+        return auth_page("Reset password", form)
+    problem = AUTH.request_reset(request.form.get("username", ""), lambda text: m.send_telegram(S, text))
+    if problem:
+        return auth_page("Reset password", form, problem), 400
+    return redirect("/reset?sent=1")
+
+
+@app.route("/reset", methods=["GET", "POST"])
+def reset_page():
+    form = ('<form method=post><label>Code from Telegram<input name=code inputmode=numeric autocomplete=one-time-code '
+            'pattern="[0-9]{6}" maxlength=6 required autofocus></label>' + _pw_fields()
+            + '<button type=submit>Set new password</button></form>'
+            '<p><a href="/forgot">Send a new code</a> · <a href="/login">Back to sign in</a></p>')
+    if request.method == "GET":
+        sent = "If the username is correct, a code was sent to Telegram. It is valid for 10 minutes."
+        return auth_page("Reset password", form, sent if request.args.get("sent") else "", ok=True)
+    pw = request.form.get("password", "")
+    problem = AUTH.password_problem(pw, request.form.get("confirm", ""))
+    if problem:
+        return auth_page("Reset password", form, problem), 400
+    if not AUTH.reset_with_code(request.form.get("code", "")):
+        return auth_page("Reset password", form, "The code is wrong or has expired. Request a new code."), 400
+    _start_session(AUTH.set_password(pw))
+    return redirect("/")
+
+
+@app.after_request
+def add_login_helpers(r):
+    """Pages that lose their session (expired, signed out elsewhere, password changed) go back to the login page."""
+    if r.mimetype == "text/html" and not r.direct_passthrough and request.path not in PUBLIC_PATHS | ACCOUNT_PATHS \
+            and not request.path.startswith("/app") and r.status_code == 200:
+        r.set_data(r.get_data(as_text=True).replace("<meta charset=utf-8>", "<meta charset=utf-8>" + AUTH_FETCH_JS, 1))
+        r.headers["Cache-Control"] = "no-store"
+    return r
 
 
 @app.errorhandler(Exception)
@@ -833,8 +1001,29 @@ def _js(o):
     return str(o)
 
 
+def ws_session(ws):
+    """The signed Flask session sent with the WebSocket handshake (cookies are shared across ports)."""
+    req = getattr(ws, "request", None)
+    headers = getattr(req, "headers", None) or getattr(ws, "request_headers", None) or {}
+    try:
+        cookie = SimpleCookie(headers.get("Cookie", "")).get(app.config["SESSION_COOKIE_NAME"])
+        if cookie is None:
+            return None
+        data = app.session_interface.get_signing_serializer(app).loads(
+            cookie.value, max_age=int(app.permanent_session_lifetime.total_seconds()))
+    except Exception:                      # malformed cookie, bad signature or expired
+        return None
+    sess = data.get("auth") if isinstance(data, dict) else None
+    user = AUTH.valid(sess)
+    return sess if user and not user.get("must_change") else None
+
+
 async def ws_handler(ws):
     """One connection per open page: send the full state at once, then keep it open for pushes."""
+    ws.prosper_auth = ws_session(ws)
+    if ws.prosper_auth is None:
+        await ws.close(4401, "login required")
+        return
     WS_CLIENTS.add(ws)
     try:
         await ws.send(json.dumps(await asyncio.to_thread(build_state), default=_js))
@@ -848,6 +1037,12 @@ async def ws_broadcaster():
     """Check the state twice a second and push it to every open page ONLY when something changed."""
     last = None
     while True:
+        try:
+            for ws in [w for w in WS_CLIENTS if not AUTH.valid(w.prosper_auth)]:   # expired or password changed
+                WS_CLIENTS.discard(ws)
+                await ws.close(4401, "login required")
+        except Exception as e:
+            print("[ws] session check error:", e)
         if WS_CLIENTS:
             try:
                 msg = json.dumps(await asyncio.to_thread(build_state), default=_js)
@@ -975,7 +1170,8 @@ def api_paper():
 
 @app.get("/")
 def index():
-    return Response(HTML.replace("__TFS__", json.dumps(list(m.TF_MAP))).replace("__VIEWS__", subviews()), mimetype="text/html")
+    return Response(HTML.replace("__TFS__", json.dumps(list(m.TF_MAP))).replace("__VIEWS__", subviews())
+                    .replace("__USER__", escape(g.user["username"])), mimetype="text/html")
 
 
 FRONTEND_DIST = Path(__file__).with_name("frontend") / "dist"
@@ -1367,11 +1563,12 @@ td{padding:8px 6px;border-top:1px solid var(--bd);white-space:nowrap}
 #colmenu[hidden]{display:none}#colmenu h3{margin:10px 0 4px;font-size:11px;letter-spacing:.08em;color:var(--mut);text-transform:uppercase}#colmenu h3:first-child{margin-top:0}
 .cgrid{display:grid;grid-template-columns:1fr 1fr;gap:2px 12px}.cgrid label{display:flex;align-items:center;gap:8px;padding:4px 0;cursor:pointer}.cgrid input{width:16px;height:16px;padding:0}
 .presets{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px;padding-top:10px;border-top:1px solid var(--bd)}.presets button{padding:4px 10px;font-size:13px}
+.acct{margin-left:auto;display:flex;gap:10px;align-items:center;color:var(--mut)}.acct a{color:#7ea2ff;text-decoration:none}.acct a:hover{text-decoration:underline}.acct form{margin:0}
 #wltbl th .hx{visibility:hidden;margin-left:4px;padding:0 5px;border:0;background:none;color:var(--mut);font-size:11px;line-height:18px}#wltbl th:hover .hx,#wltbl th:focus-within .hx{visibility:visible}
 .tabs{display:flex;flex-wrap:nowrap;gap:8px;margin-left:auto}.tabs button[aria-selected=true]{border-color:#7ea2ff;color:#7ea2ff;font-weight:600}.mut{color:var(--mut)}
 </style>
 <div class=top><h1>Prosper</h1><span id=src class="chip sell" role=status aria-label="Data status: starting">Data starting</span>
-<button id=togside>◀ Hide panel</button><button id=sqall style="color:var(--r)">⏹ Square off all</button><button id=reset2>Reset paper account</button><div class=tabs><button id=tab-main aria-selected=true>Dashboard</button><button id=tab-pos aria-selected=false>📌 Positions</button><button id=tab-pnl aria-selected=false>💰 P&amp;L</button><button id=tab-set aria-selected=false>⚙ Settings</button><button id=tab-logs aria-selected=false>Logs</button></div></div>
+<button id=togside>◀ Hide panel</button><button id=sqall style="color:var(--r)">⏹ Square off all</button><button id=reset2>Reset paper account</button><div class=tabs><button id=tab-main aria-selected=true>Dashboard</button><button id=tab-pos aria-selected=false>📌 Positions</button><button id=tab-pnl aria-selected=false>💰 P&amp;L</button><button id=tab-set aria-selected=false>⚙ Settings</button><button id=tab-logs aria-selected=false>Logs</button></div><div class=acct><span title="Signed in user">👤 __USER__</span><a href="/account">Change password</a><form method=post action="/logout"><button type=submit>Logout</button></form></div></div>
 <div id=warn role=alert style="color:var(--r);font-weight:600"></div><div id=msg role=status style="color:var(--r)"></div>
 <div id=v-main>
 <div class=kpis id=kpi></div>
@@ -1512,6 +1709,18 @@ connectWS();
 </script>"""
 
 CSS = re.search(r"<style>(.*?)</style>", HTML, re.S).group(1)
+AUTHHTML = r"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>__TITLE__ · Prosper</title><style>__CSS__
+body{display:grid;place-items:center;min-height:100vh}.box{width:min(380px,100%)}.box h1{margin-bottom:4px}
+.box h2{font-size:15px;color:var(--mut);font-weight:500;margin:0 0 16px}.box form{display:flex;flex-direction:column;gap:12px}
+.box label{display:flex;flex-direction:column;align-items:stretch;gap:6px;margin:0;color:var(--mut);font-size:13px}
+.box input{width:100%;padding:10px}.box button{background:#6b7cff;border-color:#6b7cff;color:#fff;font-weight:600;padding:10px;margin-top:4px}
+.box a{color:#7ea2ff}.box p{color:var(--mut);font-size:13px}.note{padding:8px 10px;border-radius:6px}.note.bad{background:#3a1c1c;color:var(--r)}.note.ok{background:#16361f;color:var(--g)}
+</style><main class="card box"><h1>Prosper</h1><h2>__TITLE__</h2>__MSG__ __BODY__</main>"""
+AUTH_FETCH_JS = ('<script>(()=>{const f=window.fetch;window.fetch=async(...a)=>{const r=await f(...a);'
+                 'if(r.status===401||(r.status===403&&r.headers.get("content-type")?.includes("json")&&'
+                 '(await r.clone().text()).includes("Password change required")))'
+                 'location.href="/login?next="+encodeURIComponent(location.pathname);return r}})()</script>')
 SETHTML = r"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Settings - Prosper</title><style>__CSS__
 .sgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:14px}.f{display:flex;flex-direction:column;gap:6px}
@@ -1718,6 +1927,8 @@ def start_dashboard():
     global LOGS
     LOGS = app_logs.configure(DATA_DIR / "logs")
     app_logs.logger.info("Dashboard starting")
+    if AUTH.user().get("must_change"):
+        print(f"[login] default sign-in: {auth.DEFAULT_USERNAME} / {auth.DEFAULT_PASSWORD} (you must change it on first login)")
     if tn is None:
         app_logs.logger.warning("Optional paper-order Telegram notifier is unavailable")
     load_config()

@@ -28,8 +28,7 @@ servers:
       appName:
         default: prosper
 security:
-  - {}
-  - dashboardBasic: []
+  - dashboardSession: []
 tags:
   - name: Snapshot
   - name: Settings
@@ -293,12 +292,13 @@ paths:
         "503": { $ref: "#/components/responses/Unavailable" }
 components:
   securitySchemes:
-    dashboardBasic:
-      type: http
-      scheme: basic
+    dashboardSession:
+      type: apiKey
+      in: cookie
+      name: prosper_session
       description: |
-        Azure only, until token login replaces it (migration step 3). User name `dashboard`,
-        password from the `PROSPER_DASHBOARD_PASSWORD` app setting. Local runs need no login.
+        Signed session cookie set by the /login page (10 hours). Without it every route answers
+        401; while the default password is still in use it answers 403 until the password is changed.
   parameters:
     Symbol:
       name: symbol

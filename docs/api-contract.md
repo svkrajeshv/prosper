@@ -10,9 +10,11 @@ React app replaces them; both versions share the same in-memory state.
 
 ## 1. Current routes (v0)
 
-All routes live in `dashboard.py` (Flask, port 8050). On Azure every route needs
-HTTP Basic login (`dashboard` / `PROSPER_DASHBOARD_PASSWORD`) and cross-site
-writes are rejected.
+All routes live in `dashboard.py` (Flask, port 8050). Every route except the
+sign-in pages (`/login`, `/forgot`, `/reset`) needs a signed-in session cookie
+(`prosper_session`); without one APIs answer 401 and pages redirect to `/login`.
+While the default password is still in use, APIs answer 403 until it is changed.
+Cross-site writes are rejected.
 
 | Method | Path | Request | Response today |
 |---|---|---|---|
@@ -134,13 +136,13 @@ Planned design (OpenAPI does not describe WebSockets, so it is specified here):
 
 ## 6. Security
 
-- Local runs stay login-free and bound to `127.0.0.1`.
-- Azure keeps HTTP Basic until step 3 replaces it with token login (needed for
-  the Android app). The spec already marks every route as login-protected there.
+- Local runs are bound to `127.0.0.1`. Local and Azure runs both use the same
+  session-cookie login (single account, password hashed in `auth.json`, reset
+  codes via the Telegram bot). Token login for the Android app is still step 3.
 - Every v1 request other than GET is rejected with 403 when the browser reports
   it as cross-site (`Sec-Fetch-Site`) or its `Origin` is a different host. This
-  matters locally, where there is no login: without it any website could reset
-  the paper account through the user's browser. A React dev server on another
+  stops other websites from using the signed-in browser session to change
+  state (for example resetting the paper account). A React dev server on another
   port must therefore proxy API calls so they reach the backend as same-origin.
 - Broker credentials, the TOTP secret and the Telegram token are never part of
   any response.
